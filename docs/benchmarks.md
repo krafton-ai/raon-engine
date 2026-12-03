@@ -11,8 +11,8 @@ its own tokenizer and template and exactly 300 generated tokens. Decode starts a
 Raon runs use the public `fb5d0ad` code and report the mean of three run medians ± the 95% confidence interval.
 Other models report medians from one archived run per configuration. The runs took place in separate sessions.
 
-Memory is macOS peak process footprint in decimal GB, with the maximum of three runs for Raon.
-Inkling’s M4 Max memory is peak resident set size (RSS). A dash indicates unavailable process footprint.
+Peak memory is the larger of macOS peak resident set size (RSS) and peak memory footprint from the
+same run, in decimal GB. Raon reports the highest such value across its three runs.
 
 ### M1 Pro same-prompt results
 
@@ -20,19 +20,19 @@ Inkling’s M4 Max memory is peak resident set size (RSS). A dash indicates unav
 | --- | --- | ---: | ---: | ---: |
 | Raon-1 mini · Raon Engine | 7 GiB cache, standard head, DFlash2 off | 39.0 ± 0.2 | 39.2 ± 0.1 | 11.76 |
 | Raon-1 mini · Raon Engine | 7 GiB cache, 2-bit head, DFlash2 off | 42.0 ± 0.0 | 42.4 ± 0.0 | 11.95 |
-| Gemma 4 26B-A4B IT | llama.cpp Metal UD-IQ2_XXS, draft off | 24.79 | 24.82 | — |
-| Qwen3.6-35B-A3B | llama.cpp Metal IQ2_XS, draft off | 35.12 | 35.38 | — |
-| Inkling 2 Mini | Atomic Engine IQ2_M + DSpark Q8_0 | 8.28 | 29.06 | — |
+| Gemma 4 26B-A4B IT | llama.cpp Metal UD-IQ2_XXS, draft off | 24.79 | 24.82 | 8.49 |
+| Qwen3.6-35B-A3B | llama.cpp Metal IQ2_XS, draft off | 35.12 | 35.38 | 9.43 |
+| Inkling 2 Mini | Atomic Engine IQ2_M + DSpark Q8_0 | 8.28 | 29.06 | 9.78 |
 
 ### M4 Pro same-prompt results
 
 | Model | Deployment | General (tok/s) | Structured (tok/s) | Peak memory (GB) |
 | --- | --- | ---: | ---: | ---: |
 | Raon-1 mini · Raon Engine | 7 GiB cache, 2-bit head, DFlash2 on | 73.1 ± 5.8 | 145.1 ± 9.3 | 13.50 |
-| Gemma 4 26B-A4B IT | llama.cpp Metal UD-IQ2_XXS, draft off | 54.38 | 54.54 | — |
-| Gemma 4 26B-A4B IT | llama.cpp Metal UD-IQ3_S, draft off | 52.17 | 52.38 | — |
-| Qwen3.6-35B-A3B | llama.cpp Metal IQ2_XS, draft off | 60.48 | 60.48 | — |
-| Inkling 2 Mini | Atomic Engine IQ2_M + DSpark Q8_0 | 19.91 | 62.78 | — |
+| Gemma 4 26B-A4B IT | llama.cpp Metal UD-IQ2_XXS, draft off | 54.38 | 54.54 | 10.17 |
+| Gemma 4 26B-A4B IT | llama.cpp Metal UD-IQ3_S, draft off | 52.17 | 52.38 | 11.51 |
+| Qwen3.6-35B-A3B | llama.cpp Metal IQ2_XS, draft off | 60.48 | 60.48 | 11.70 |
+| Inkling 2 Mini | Atomic Engine IQ2_M + DSpark Q8_0 | 19.91 | 62.78 | 9.92 |
 
 ### M4 Max same-prompt results
 
@@ -42,8 +42,8 @@ Inkling’s M4 Max memory is peak resident set size (RSS). A dash indicates unav
 | Raon-1 mini · Raon Engine | 10 GiB cache, 2-bit head, DFlash2 on | 122.4 ± 0.0 | 275.7 ± 0.9 | 16.98 |
 | Gemma 4 26B-A4B IT | MLX NVFP4 + BF16 Assistant | 79.08 | 134.29 | 19.50 |
 | Qwen3.6-35B-A3B | MLX NVFP4 + BF16 MTP | 103.63 | 119.66 | 25.68 |
-| Qwen3.6-35B-A3B | llama.cpp Metal IQ2_XS, draft off | 95.98 | 95.04 | — |
-| Inkling 2 Mini | Atomic Engine IQ2_M + DSpark Q8_0 | 31.48 | 96.84 | 9.84 (RSS) |
+| Qwen3.6-35B-A3B | llama.cpp Metal IQ2_XS, draft off | 95.98 | 95.04 | 11.90 |
+| Inkling 2 Mini | Atomic Engine IQ2_M + DSpark Q8_0 | 31.48 | 96.84 | 9.84 |
 
 <details>
 <summary>Model settings and prompt archive</summary>
