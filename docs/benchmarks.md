@@ -1,0 +1,67 @@
+# Raon Engine benchmarks
+
+[README](../README.md#speed) · [Raon cache and option matrix](mac-cache-matrix.md) · [Expert cache and memory](expert-cache.md)
+
+## Same-prompt comparison across Macs
+
+[M1 Pro](#m1-pro-same-prompt-results) · [M4 Pro](#m4-pro-same-prompt-results) · [M4 Max](#m4-max-same-prompt-results)
+
+Each deployment used the same five general and five structured prompts, with 3,760 input tokens under
+its own tokenizer and template and exactly 300 generated tokens. Decode starts at the first output token.
+Raon runs use the public `fb5d0ad` code and report the mean of three run medians ± the 95% confidence interval.
+Other models report medians from one archived run per configuration. The runs took place in separate sessions.
+
+Memory is macOS peak process footprint in decimal GB, with the maximum of three runs for Raon.
+Inkling’s M4 Max memory is peak resident set size (RSS). A dash indicates unavailable process footprint.
+
+### M1 Pro same-prompt results
+
+| Model | Deployment | General (tok/s) | Structured (tok/s) | Peak memory (GB) |
+| --- | --- | ---: | ---: | ---: |
+| Raon-1 mini · Raon Engine | 7 GiB cache, standard head, DFlash2 off | 39.0 ± 0.2 | 39.2 ± 0.1 | 11.76 |
+| Raon-1 mini · Raon Engine | 7 GiB cache, 2-bit head, DFlash2 off | 42.0 ± 0.0 | 42.4 ± 0.0 | 11.95 |
+| Gemma 4 26B-A4B IT | llama.cpp Metal UD-IQ2_XXS, draft off | 24.79 | 24.82 | — |
+| Qwen3.6-35B-A3B | llama.cpp Metal IQ2_XS, draft off | 35.12 | 35.38 | — |
+| Inkling 2 Mini | Atomic Engine IQ2_M + DSpark Q8_0 | 8.28 | 29.06 | — |
+
+### M4 Pro same-prompt results
+
+| Model | Deployment | General (tok/s) | Structured (tok/s) | Peak memory (GB) |
+| --- | --- | ---: | ---: | ---: |
+| Raon-1 mini · Raon Engine | 7 GiB cache, 2-bit head, DFlash2 on | 73.1 ± 5.8 | 145.1 ± 9.3 | 13.50 |
+| Gemma 4 26B-A4B IT | llama.cpp Metal UD-IQ2_XXS, draft off | 54.38 | 54.54 | — |
+| Gemma 4 26B-A4B IT | llama.cpp Metal UD-IQ3_S, draft off | 52.17 | 52.38 | — |
+| Qwen3.6-35B-A3B | llama.cpp Metal IQ2_XS, draft off | 60.48 | 60.48 | — |
+| Inkling 2 Mini | Atomic Engine IQ2_M + DSpark Q8_0 | 19.91 | 62.78 | — |
+
+### M4 Max same-prompt results
+
+| Model | Deployment | General (tok/s) | Structured (tok/s) | Peak memory (GB) |
+| --- | --- | ---: | ---: | ---: |
+| Raon-1 mini · Raon Engine | 8 GiB cache, 2-bit head, DFlash2 on | 121.2 ± 0.2 | 273.5 ± 2.3 | 14.74 |
+| Raon-1 mini · Raon Engine | 10 GiB cache, 2-bit head, DFlash2 on | 122.4 ± 0.0 | 275.7 ± 0.9 | 16.98 |
+| Gemma 4 26B-A4B IT | MLX NVFP4 + BF16 Assistant | 79.08 | 134.29 | 19.50 |
+| Qwen3.6-35B-A3B | MLX NVFP4 + BF16 MTP | 103.63 | 119.66 | 25.68 |
+| Qwen3.6-35B-A3B | llama.cpp Metal IQ2_XS, draft off | 95.98 | 95.04 | — |
+| Inkling 2 Mini | Atomic Engine IQ2_M + DSpark Q8_0 | 31.48 | 96.84 | 9.84 (RSS) |
+
+<details>
+<summary>Model settings and prompt archive</summary>
+
+Qwen IQ2_XS used the same GGUF across all three Macs (SHA-256
+`a873df6cd354f49c87d4ab0382d5301b3fe9bb16ba68577a70efe6a57a2bd23d`), with full Metal offload,
+4,096-token context, Q4_0 K/V cache and Flash Attention. The prompt archive has SHA-256
+`053faf7207aaf6c8d2798f9da34e9c8b93a1a9ebf6031775e55f200a3720cf7a`.
+
+</details>
+
+### M4 Max cache and DFlash2 settings on the 300-token workload
+
+All four configurations use the 2-bit head on `fb5d0ad`.
+
+| Expert cache | DFlash2 | General (tok/s) | Structured (tok/s) | Peak footprint (GB) |
+| --- | --- | ---: | ---: | ---: |
+| 7 GiB | Off | 123.5 ± 0.4 | 124.9 ± 0.6 | 12.18 |
+| 7 GiB | On | 121.0 ± 1.1 | 274.0 ± 1.9 | 13.67 |
+| 8 GiB | Off | 125.2 ± 0.1 | 125.9 ± 0.2 | 13.15 |
+| 8 GiB | On | 121.2 ± 0.2 | 273.5 ± 2.3 | 14.74 |

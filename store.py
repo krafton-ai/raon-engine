@@ -1,0 +1,115 @@
+"""Expert reads straight from the model package's safetensors, so no second copy of the experts is kept. One expert =
+six pieces (up, gate, down codes and scales), each a slice of its layer's stacked tensor. Every read
+covers whole 16 KiB pages (staging buffer, then the piece is copied into the slot): macOS serves unaligned F_NOCACHE
+reads partly through the OS file cache, so the experts would stay cached there."""
+import threading
+import fcntl, json, os, struct
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+import numpy as np
+
+from adapters import model as adapter
+
+KEYS = adapter.SLOT_KEYS  # the arrays of one expert slot
+F_NOCACHE = 48  # macOS fcntl: reads bypass the page cache
+ALIGN = 16384
+
+
+def safetensors_headers(pkg):
+    """(file, header length, header) of each model-*.safetensors of the package, in file order."""
+    files = sorted(Path(pkg).glob("model-*.safetensors"))
+    if not files:
+        raise FileNotFoundError(f"no model-*.safetensors in {pkg}")
+    for f in files:
+        with open(f, "rb") as fh:
+            n = struct.unpack("<Q", fh.read(8))[0]
+            yield f, n, json.loads(fh.read(n))
+
+
+def locate(pkg):
+    """(layer, proj, name) -> (file, offset of expert 0, bytes per expert, shape of one expert, dtype, n_experts)."""
+    loc = {}
+    for f, n, head in safetensors_headers(pkg):
+        for k, v in head.items():
+            tid = adapter.expert_tensor_id(k)
+            if tid is None or tid[2] == "global_scale":
+                continue
+            if v["dtype"] not in adapter.DTYPES:
+                raise ValueError(f"{k}: unsupported dtype {v['dtype']}")
+            start, end = v["data_offsets"]
+            loc[tid] = (f, 8 + n + start, (end - start) // v["shape"][0], tuple(v["shape"][1:]), adapter.DTYPES[v["dtype"]],
+                        v["shape"][0])
+    return loc
+
+
+def global_scales(pkg):
+    """Per-expert FP32 global scales of gate_up and down, from the package safetensors headers."""
+    gs = {}
+    for f, n, head in safetensors_headers(pkg):
+        with open(f, "rb") as fh:
+            for k, v in head.items():
+                tid = adapter.expert_tensor_id(k)
+                if tid is not None and tid[2] == "global_scale":
+                    fh.seek(8 + n + v["data_offsets"][0])
+                    gs[tid[:2]] = np.frombuffer(fh.read(v["data_offsets"][1] - v["data_offsets"][0]), np.float32).copy()
+    return adapter.split_global_scales(gs)
+
+
+class PackageStore:
+    """The experts read from the package's safetensors (see the module docstring)."""
+
+    def __init__(self, pkg, threads=8):
+        loc = locate(pkg)
+        self.layers, self.n_experts, self.record_bytes, _ = adapter.record_layout(loc)
+        self.row = {l: i for i, l in enumerate(self.layers)}
+        self.gs_gate_up, self.gs_down = global_scales(pkg)
+        self.fds, self.size = {}, {}
+        for f in sorted({v[0] for v in loc.values()}):
+            fd = os.open(f, os.O_RDONLY)
+            fcntl.fcntl(fd, F_NOCACHE, 1)
+            self.fds[f], self.size[fd] = fd, os.path.getsize(f)
+        self.pieces = {l: [(self.fds[loc[(l, p, m)][0]], loc[(l, p, m)][1], loc[(l, p, m)][2], v, half * loc[(l, p, m)][2])
+                           for (p, m), (v, half) in adapter.SLOT_PIECES.items()] for l in self.layers}
+        self.pool = ThreadPoolExecutor(threads)
+        self.tls = threading.local()
+        self.n_read = 0
+
+    def _read_piece(self, fd, off, mv):
+        a = off - off % ALIGN
+        b = min(-(-(off + len(mv)) // ALIGN) * ALIGN, self.size[fd])
+        buf = getattr(self.tls, "buf", None)
+        if buf is None or len(buf) < b - a:
+            raw = np.empty(b - a + 2 * ALIGN, np.uint8)
+            o = (-raw.ctypes.data) % ALIGN
+            buf = self.tls.buf = raw[o:o + b - a + ALIGN]
+        got = os.preadv(fd, [memoryview(buf[:b - a])], a)
+        if got != b - a:
+            raise OSError(f"short read at {a}: {got} of {b - a} bytes")
+        mv[:] = memoryview(buf[off - a:off - a + len(mv)])
+
+    def submit(self, layer, jobs):
+        """jobs: [(expert, [4 writable byte views])] -> futures (one per piece)."""
+        self.n_read += len(jobs)
+        return [self.pool.submit(self._read_piece, fd, off0 + e * nb, views[v][at:at + nb])
+                for e, views in jobs for fd, off0, nb, v, at in self.pieces[layer]]
+
+    def submit_experts(self, layer, jobs):
+        """Queue one task per decode slot and read its pieces with the same worker."""
+        self.n_read += len(jobs)
+        return [self.pool.submit(self.read_expert, layer, expert, views) for expert, views in jobs]
+
+    def read_expert(self, layer, e, views):
+        """Read one expert into its 4 byte views now (in the calling thread): its six pieces in turn."""
+        for fd, off0, nb, v, at in self.pieces[layer]:
+            self._read_piece(fd, off0 + e * nb, views[v][at:at + nb])
+
+    def close(self):
+        self.pool.shutdown(wait=True)
+        for fd in self.fds.values():
+            os.close(fd)
+        self.fds = {}
+
+
+def byte_views(arrays, i):
+    """Writable byte views of row i of the four arrays (the targets of one expert read)."""
+    return [memoryview(arrays[k][i]).cast("B") for k in KEYS]

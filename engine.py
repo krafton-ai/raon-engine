@@ -1,0 +1,264 @@
+"""Engine shared by generate.py and server.py: model download, expert offload, one conversation's KV cache.
+
+A request is rendered with the chat template. If the text starts with the text already in the KV cache (the previous
+turn: prompt, answer, end-of-turn marker), only the rest is prefilled; otherwise the cache is rebuilt. The
+linear-attention layers keep a running state that cannot be rewound, so reuse is prefix-only."""
+import json, sys, time
+from contextlib import nullcontext
+from pathlib import Path
+import mlx.core as mx
+from mlx_lm import load
+from mlx_lm.sample_utils import make_sampler
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+from adapters import model as adapter
+from embedding import use_disk_embedding
+from offload import Offload
+
+__version__ = "0.1.0"
+REPO, REVISION, EFFORTS = adapter.REPO, adapter.REVISION, adapter.EFFORTS
+CACHE_GB = tuple(sorted(adapter.TURBO_CACHE_PLANS))  # expert cache sizes in GiB
+eval_cache_per_layer = adapter.eval_cache_per_layer
+PREFILL_CHUNK = 8192
+PROMPT_CACHE_GB = 0.25  # with --draft: freed MLX buffers kept while a prompt is processed (the package's own cap is 4)
+
+
+def model_dir(name, revision):
+    if Path(name).is_dir():
+        return str(Path(name).resolve())
+    if name.startswith((".", "/", "~")) or name.count("/") != 1:
+        raise FileNotFoundError(f"model folder not found: {name}")
+    from huggingface_hub import snapshot_download
+    print(f"[model] {name}@{revision[:8]} (downloaded on first use, 18.7 GB)", file=sys.stderr)
+    return snapshot_download(name, revision=revision, allow_patterns=adapter.PATTERNS)
+
+
+def prefill(model, ids, cache, chunk):
+    """Prompt in pieces of `chunk` tokens. Each piece reads the experts it uses again, so small pieces are slower
+    and save little memory. Only the caches are evaluated: the prompt's logits are never computed. A last piece of
+    one token is joined to the one before (a one-token call would take the decode path)."""
+    step = chunk if chunk and chunk > 0 else len(ids)
+    starts = list(range(0, len(ids), step))
+    if len(starts) > 1 and len(ids) - starts[-1] == 1:
+        starts.pop()
+    for i, j in zip(starts, starts[1:] + [len(ids)]):
+        model(mx.array([ids[i:j]]), cache=cache)
+        mx.eval([c.state for c in cache])
+
+
+class Engine:
+    def __init__(self, model=REPO, revision=REVISION, expert_cache_gb=8, prefill_chunk=PREFILL_CHUNK,
+                 enable_thinking=False, fill=True, reasoning_effort=None, two_stage_head=False, draft=False,
+                 prompt_mode="pool", prompt_cache_gb=PROMPT_CACHE_GB, cache_split="plan"):
+        if expert_cache_gb not in CACHE_GB:
+            raise ValueError(f"expert cache size must be one of {', '.join(map(str, CACHE_GB))} GiB, got {expert_cache_gb}")
+        if reasoning_effort is not None and reasoning_effort not in EFFORTS:
+            raise ValueError(f"unknown reasoning effort {reasoning_effort!r}: {', '.join(EFFORTS)}")
+        self.prefill_chunk = prefill_chunk
+        self.enable_thinking = enable_thinking
+        self.default_effort = self.effort = reasoning_effort  # None: the model's default effort (high)
+        self.pkg = model_dir(model, revision)
+        mx.set_cache_limit(256 * 2**20)
+        t0 = time.perf_counter()
+        self.model, self.tok = load(self.pkg, trust_remote_code=True, lazy=True)
+        self.G = type(self.model).__init__.__globals__
+        eval_cache_per_layer(self.model)
+        self.disk_embedding = use_disk_embedding(self.model, self.pkg)  # 1.24 GiB less memory, same outputs
+        self.off = Offload(self.model, self.pkg, expert_cache_gb, fill=fill, prompt_mode=prompt_mode,
+                           cache_split=cache_split)
+        self.two_stage_head, self.gen = two_stage_head, None
+        if two_stage_head:  # output head: a 2-bit first stage picks candidates, the exact head scores them
+            adapter.enable_two_stage_head(self.G, self.model, self.pkg)
+        if draft:  # speculative decoding with the model's draft; a small prompt_cache_gb keeps the process smaller
+            self.gen = adapter.draft_generator(self.G, self.model, self.pkg, offload=True, prompt_cache_gb=prompt_cache_gb, offloader=self.off)
+        self.eos = set(self.tok.eos_token_ids)
+        self._check_effort(reasoning_effort)
+        self.end_ids = self.encode(adapter.END_OF_TURN)
+        self.reset()
+        print(f"[Raon Engine {__version__} | load {time.perf_counter() - t0:.1f} s, memory {mx.get_active_memory() / 1e9:.1f} GB, "
+              f"beta {self.off.beta}, expert cache {expert_cache_gb} GiB, prompt mode {prompt_mode}, two-stage head {'on' if two_stage_head else 'off'}, "
+              f"draft {'on' if draft else 'off'}, prefill chunk {prefill_chunk}]", file=sys.stderr)
+
+    def close(self):
+        """Wait for pending expert reads and close the model files."""
+        self.off.close()
+
+    def reset(self):
+        """Forget the conversation (the expert cache stays warm)."""
+        self.cache = self.model.make_cache()
+        adapter.set_effort(self.model, self.cache, self.effort)
+        self.cache_text, self.cache_tokens = "", 0
+
+    def _check_effort(self, effort):
+        """Reasoning effort: none (thinking off), low, medium, high, xhigh, max, or None for the model's default.
+        A model without effort steering accepts only None and none."""
+        adapter.check_effort(self.model, effort)
+
+    def set_effort(self, effort):
+        """Change the reasoning effort; the conversation's KV cache is rebuilt (an effort belongs to the cache)."""
+        if effort != self.effort:
+            self._check_effort(effort)
+            self.effort = effort
+            self.reset()
+
+    def render(self, messages, enable_thinking=None):
+        kw = dict(add_generation_prompt=True, tokenize=False)
+        try:
+            on = self.enable_thinking if enable_thinking is None else enable_thinking
+            thinking = on and self.effort != "none"  # none turns thinking off
+            return self.tok.apply_chat_template(messages, enable_thinking=thinking, **kw)
+        except TypeError:
+            return self.tok.apply_chat_template(messages, **kw)
+
+    def encode(self, text):
+        return self.tok.encode(text, add_special_tokens=False)
+
+    def chat(self, messages, reasoning_effort=None, enable_thinking=None, **kw):
+        """Answer an OpenAI-style message list (chat template applied). reasoning_effort: this request's effort
+        (None: the engine's default); enable_thinking: this request's thinking switch (None: the engine's).
+        See run() for the other arguments."""
+        self.set_effort(reasoning_effort if reasoning_effort is not None else self.default_effort)
+        return self.run(self.render(messages, enable_thinking), chat=True, **kw)
+
+    def complete(self, prompt, reasoning_effort=None, **kw):
+        """Continue raw text (no chat template), like /v1/completions."""
+        self.set_effort(reasoning_effort if reasoning_effort is not None else self.default_effort)
+        return self.run(prompt, chat=False, **kw)
+
+    def run(self, *args, **kw):
+        """See _run. After each request MLX's buffer cache is emptied: an idle server then holds no freed buffers (up
+        to the cache limit, 1 GB with the draft). Outputs are unchanged."""
+        try:
+            return self._run(*args, **kw)
+        finally:
+            mx.clear_cache()
+
+    def _run(self, text, chat=True, max_tokens=1024, temperature=0.0, top_p=1.0, stop=None, on_text=None):
+        """Generate after `text`. If `text` starts with the text already in the KV cache, only the rest is prefilled;
+        otherwise the cache is rebuilt. on_text(str) receives decoded pieces as they come. `stop`: list of strings
+        that end the answer (not included). Returns dict(text, finish_reason, token counts, timings, offload stats)."""
+        if not isinstance(max_tokens, int) or max_tokens < 1:
+            raise ValueError(f"max_tokens must be an integer >= 1, got {max_tokens!r}")
+        if not text:
+            raise ValueError("empty input")
+        stop = [x for x in (stop or []) if x]
+        mx.reset_peak_memory()
+        if self.gen is not None:
+            return self._run_draft(text, max_tokens, temperature, top_p, stop, on_text)
+        if not (self.cache_text and text.startswith(self.cache_text)):
+            self.reset()
+        new = self.encode(text[len(self.cache_text):])
+        if not new:  # nothing new (same text again): rebuild so there is a token to start from
+            self.reset()
+            new = self.encode(text)
+        n_reused = self.cache_tokens
+        try:
+            t = time.perf_counter()
+            if len(new) > 1:
+                prefill(self.model, new[:-1], self.cache, self.prefill_chunk)
+            t_pre = time.perf_counter() - t
+            return self._decode(text, chat, new, n_reused, t_pre, max_tokens, temperature, top_p, stop, on_text)
+        except BaseException:  # e.g. the client went away: the cache state is unknown
+            self.reset()
+            raise
+
+    def _tokens(self, first, max_tokens, temperature, top_p):
+        """The decode loop on the conversation's KV cache: yields token ids, starting by feeding `first`."""
+        sampler = None if temperature <= 0 else make_sampler(temp=temperature, top_p=top_p if top_p < 1 else 0.0)
+        y = first
+        for _ in range(max_tokens):
+            lg = self.model(mx.array([[y]]), cache=self.cache)[0, -1]
+            if sampler is None:
+                y = adapter.greedy(self.G, lg)
+            else:
+                lp = lg.astype(mx.float32)
+                y = int(sampler((lp - mx.logsumexp(lp, axis=-1, keepdims=True))[None]).item())
+            yield y
+
+    def _collect(self, tokens, stop, on_text):
+        """Consume generated ids up to an end-of-sequence token or a stop string, streaming text to on_text.
+        Returns (ids without the end token, finish_reason, cut position or None, full text, answer)."""
+        out, finish, shown, cut = [], "length", "", None
+        hold = max((len(x) for x in stop), default=1) - 1  # a stop string may still be completing: hold its length back
+        for y in tokens:
+            if y in self.eos:
+                finish = "stop"
+                break
+            out.append(y)
+            if stop or on_text:
+                s = self.tok.decode(out)
+                hit = min((s.find(x) for x in stop if x in s), default=-1)
+                if hit >= 0:
+                    cut, finish = hit, "stop"
+                    s = s[:hit]
+                if cut is None and hold:
+                    s = s[:len(s) - hold]
+                if on_text and not s.endswith("\ufffd") and len(s) > len(shown) and s.startswith(shown):
+                    on_text(s[len(shown):])
+                    shown = s
+                if cut is not None:
+                    break
+        full = self.tok.decode(out)
+        answer = full if cut is None else full[:cut]
+        if on_text and len(answer) > len(shown) and answer.startswith(shown):
+            on_text(answer[len(shown):])
+        return out, finish, cut, full, answer
+
+    def _decode(self, text, chat, new, n_reused, t_pre, max_tokens, temperature, top_p, stop, on_text):
+        self.off.reset_stats()
+        head = (adapter.head_request(self.G, self.model, adapter.sampling(self.G, temperature, top_p))
+                if self.two_stage_head else nullcontext())
+        t = time.perf_counter()
+        with head:
+            out, finish, cut, full, answer = self._collect(self._tokens(new[-1], max_tokens, temperature, top_p),
+                                                           stop, on_text)
+        dt = time.perf_counter() - t
+        # A chosen token is fed on the next step, so the last one is not in the cache yet unless the answer ended with
+        # the end-of-sequence token. A chat turn is closed as the template renders an earlier answer.
+        tail = out[-1:] if (out and finish != "stop") or cut is not None else []
+        tail = tail + (self.end_ids if chat else [])
+        if tail:
+            mx.eval(self.model(mx.array([tail]), cache=self.cache))
+        self.off.finish()
+        self.cache_text = text + full + (adapter.END_OF_TURN if chat else "")
+        self.cache_tokens = n_reused + len(new) + len(out) + (len(self.end_ids) if chat else 0)
+        st = self.off.stats()
+        return dict(text=answer, finish_reason=finish, prompt_tokens=n_reused + len(new),
+                    reused_tokens=n_reused, prefilled_tokens=len(new), completion_tokens=len(out),
+                    prefill_s=round(t_pre, 3), decode_tok_s=round(len(out) / max(dt, 1e-9), 1),
+                    hit_rate=round(st["hit_rate"], 3), disk_reads_per_token=round(st["n_read"] / max(len(out), 1), 1),
+                    skipped_per_token=round(st["dropped"] / max(len(out), 1), 1),
+                    peak_gb=round(mx.get_peak_memory() / 1e9, 2))
+
+    def _run_draft(self, text, max_tokens, temperature, top_p, stop, on_text):
+        """Speculative decoding with the DFlash2 draft. The generator keeps its own KV cache, so every request
+        processes its whole prompt (no reuse of the previous turn)."""
+        ids = self.encode(text)
+        self.reset()
+        self.off.reset_stats()
+        sampling = adapter.sampling(self.G, temperature, top_p)
+        t0 = time.perf_counter()
+        first = []
+
+        def stream():
+            for y in self.gen.stream(ids, max_tokens, eos=self.eos, sampling=sampling, effort=self.effort):
+                if not first:
+                    first.append(time.perf_counter())
+                yield int(y)
+        tokens = stream()
+        try:
+            out, finish, cut, full, answer = self._collect(tokens, stop, on_text)
+        finally:
+            tokens.close()
+        t1 = time.perf_counter()
+        self.off.finish()
+        t_first = first[0] if first else t1
+        st = self.off.stats()
+        return dict(text=answer, finish_reason=finish, prompt_tokens=len(ids), reused_tokens=0,
+                    prefilled_tokens=len(ids), completion_tokens=len(out),
+                    prefill_s=round(t_first - t0, 3),  # prompt and first token
+                    decode_tok_s=round(max(len(out) - 1, 0) / max(t1 - t_first, 1e-9), 1),
+                    hit_rate=round(st["hit_rate"], 3), disk_reads_per_token=round(st["n_read"] / max(len(out), 1), 1),
+                    skipped_per_token=round(st["dropped"] / max(len(out), 1), 1),
+                    peak_gb=round(mx.get_peak_memory() / 1e9, 2))

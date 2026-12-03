@@ -1,0 +1,115 @@
+"""Raon-1 mini on a small Mac: routed experts on disk, a user-sized expert cache in memory.
+
+  python generate.py --prompt "question"            # one answer and exit (default: 8 GiB expert cache)
+  python generate.py                            # chat: the conversation is kept (only new text is prefilled)
+  python generate.py --expert-cache-gb 6 --prompt "..."
+
+Chat commands: /reset forgets the conversation, /exit (or an empty line) quits.
+First run downloads the model from Hugging Face (see engine.py REPO, 18.7 GB); the experts are read from it directly
+(no second copy). For an HTTP API use server.py. See README.md."""
+import argparse, sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from engine import CACHE_GB, EFFORTS, PREFILL_CHUNK, PROMPT_CACHE_GB, REPO, REVISION, Engine
+from offload import CACHE_SPLITS, PROMPT_MODES
+
+
+def nonneg(cast):
+    def f(v):
+        x = cast(v)
+        if not x >= 0:
+            raise argparse.ArgumentTypeError(f"must be >= 0: {v}")
+        return x
+    return f
+
+
+def positive_int(v):
+    x = int(v)
+    if x < 1:
+        raise argparse.ArgumentTypeError(f"must be >= 1: {v}")
+    return x
+
+
+def add_engine_args(ap):
+    ap.add_argument("--model", default=REPO, help="Hugging Face repo id or a local model folder")
+    ap.add_argument("--revision", default=REVISION)
+    ap.add_argument("--expert-cache-gb", type=int, choices=CACHE_GB, default=8,
+                    help="memory for cached experts in GiB (all experts = 13.5); 8 needs about 14 GB in all")
+    ap.add_argument("--cache-split", choices=CACHE_SPLITS, default="plan",
+                    help="how the expert cache is split over the MoE layers: plan = more slots where misses "
+                         "weigh more (measured per cache size); even = the same number per layer (as before)")
+    ap.add_argument("--prefill-chunk", type=nonneg(int), default=PREFILL_CHUNK, help="prompt tokens per prefill piece (0 = all at once)")
+    ap.add_argument("--thinking", action="store_true", help="let the model think first (default off)")
+    ap.add_argument("--prompt-mode", choices=PROMPT_MODES, default="pool",
+                    help="how prompts reach the experts: pool = cached experts computed in place, the next "
+                         "layer's read ahead (default); scratch = through a buffer of all experts (about 0.9 GB "
+                         "more memory, faster long prompts); "
+                         "same outputs")
+    ap.add_argument("--two-stage-head", action="store_true",
+                    help="output head in two stages: a 2-bit head picks candidates, the exact head scores them")
+    ap.add_argument("--prompt-cache-gb", type=nonneg(float), default=PROMPT_CACHE_GB,
+                    help="with --draft: freed MLX buffers kept while a prompt is processed (more = slightly faster long "
+                         "prompts, more memory; the model package's own cap is 4)")
+    ap.add_argument("--draft", action="store_true",
+                    help="speculative decoding with the model's DFlash2 draft (each request processes its whole prompt)")
+    ap.add_argument("--reasoning-effort", default=None, choices=EFFORTS,
+                    help="none (thinking off), low, medium, high, xhigh or max; default: the model's (high)")
+
+
+def engine_from(a):
+    return Engine(model=a.model, revision=a.revision, expert_cache_gb=a.expert_cache_gb,
+                  prefill_chunk=a.prefill_chunk, enable_thinking=a.thinking,
+                  reasoning_effort=a.reasoning_effort, two_stage_head=a.two_stage_head, draft=a.draft, prompt_cache_gb=a.prompt_cache_gb,
+                  prompt_mode=a.prompt_mode, cache_split=a.cache_split)
+
+
+def show(r):
+    print(f"\n[prompt {r['prompt_tokens']} tok (reused {r['reused_tokens']}, prefilled {r['prefilled_tokens']} in "
+          f"{r['prefill_s']:.2f} s) | decode {r['completion_tokens']} tok {r['decode_tok_s']} tok/s | hit "
+          f"{r['hit_rate']}, disk reads {r['disk_reads_per_token']}/tok, skipped {r['skipped_per_token']}/tok | "
+          f"peak {r['peak_gb']} GB]", file=sys.stderr)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
+                                 allow_abbrev=False)
+    add_engine_args(ap)
+    ap.add_argument("--prompt")
+    ap.add_argument("--system", help="system message for the conversation")
+    ap.add_argument("--max-tokens", type=positive_int, default=1024)
+    ap.add_argument("--temperature", type=float, default=0.0)
+    ap.add_argument("--top-p", type=float, default=1.0)
+    a = ap.parse_args()
+    try:
+        eng = engine_from(a)
+    except (ValueError, RuntimeError, FileNotFoundError) as e:
+        sys.exit(f"error: {e}")
+    out = lambda s: print(s, end="", flush=True)
+    base = [{"role": "system", "content": a.system}] if a.system else []
+    gen = dict(max_tokens=a.max_tokens, temperature=a.temperature, top_p=a.top_p, on_text=out)
+    if a.prompt is not None:
+        show(eng.chat(base + [{"role": "user", "content": a.prompt}], **gen))
+        return
+    history = list(base)
+    print("[chat] /reset = new conversation, /exit or empty line = quit", file=sys.stderr)
+    while True:
+        try:
+            q = input("\n> ").strip()
+        except EOFError:
+            break
+        if not q or q == "/exit":
+            break
+        if q == "/reset":
+            history = list(base)
+            eng.reset()
+            print("[conversation cleared]", file=sys.stderr)
+            continue
+        history.append({"role": "user", "content": q})
+        r = eng.chat(history, **gen)
+        history.append({"role": "assistant", "content": r["text"]})
+        show(r)
+
+
+if __name__ == "__main__":
+    main()

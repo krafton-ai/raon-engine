@@ -1,0 +1,150 @@
+# Raon Engine
+
+**Run models fast on Apple silicon with less memory.**
+
+Raon Engine currently supports Raon-1 mini. It keeps expert weights on SSD, caches the ones it needs most,
+and reads missing experts in the background during generation.
+
+![license: MIT](https://img.shields.io/badge/license-MIT-blue) ![platform: Apple silicon](https://img.shields.io/badge/platform-Apple%20silicon%20macOS-lightgrey) ![python: 3.13](https://img.shields.io/badge/python-3.13-blue) ![MLX](https://img.shields.io/badge/MLX-0.32.4-orange)
+
+[Quick start](#quick-start) · [Choosing the cache size](#choosing-the-cache-size) · [Speed by Mac](#speed) · [Quality](#quality) · [Usage](docs/usage.md)
+
+**On M4 Max, an 8 GiB expert cache with the 2-bit output head and optimized DFlash2 delivers 273.5 tok/s on
+structured prompts and 121.2 tok/s on general prompts at 14.74 GB peak process footprint.**
+
+In the Q4_K_M cache-quality evaluation, the 8 GiB score minus the all-expert reference was **+0.4 percentage points** on
+GSM8K and **−2.1 points** on LiveCodeBench v6.
+[Speed benchmark](#m4-max-deployment-comparison) ·
+[Quality benchmarks](docs/quality-benchmarks.md)
+
+## Quick start
+
+Use an Apple silicon Mac, Python 3.13 and about 19 GB of free disk. The first run downloads the model.
+
+```bash
+git clone https://github.com/krafton-ai/raon-turbo && cd raon-turbo
+./install.sh
+venv/bin/python generate.py --expert-cache-gb 7
+```
+
+For the 8 GiB M4 Max setup above, run:
+
+```bash
+venv/bin/python generate.py --expert-cache-gb 8 --two-stage-head --draft
+```
+
+[CLI options, Python API and OpenAI-compatible server](docs/usage.md)
+
+## Choosing the cache size
+
+- **Quality first:** Aim for **8 GiB or more**. At 8 GiB, GSM8K accuracy was close to the fully loaded reference.
+  LiveCodeBench v6 showed a smaller observed gap at 8 GiB than at 7 GiB. At 6 GiB and below, code test pass rates
+  were measurably lower in the tested settings.
+- **16 GB Mac:** Start at **7 GiB**. Try 8 GiB if your typical requests fit comfortably. Switch back to 7 GiB if
+  macOS starts swapping or generation slows sharply.
+
+[Quality by cache size and confidence intervals](docs/expert-cache.md#quality) · [Memory and KV sizing](docs/expert-cache.md#memory-budget)
+
+## Speed
+
+| Mac | Measured configuration | General decode | Structured decode |
+|---|---|---:|---:|
+| M1 Pro | 7 GiB, 2-bit head, DFlash2 off | 42.0 tok/s | 42.4 tok/s |
+| M4 Pro | 7 GiB, 2-bit head + DFlash2 | 73.1 tok/s | 145.1 tok/s |
+| M4 Max | 8 GiB, 2-bit head + DFlash2 | 121.2 tok/s | 273.5 tok/s |
+
+### M4 Max deployment comparison
+
+![M4 Max decode speed and peak memory for Raon, Gemma, Qwen, and Inkling](docs/assets/m4-max-decode-comparison.png)
+
+![Four-model replay of the same 300-token structured output task on M4 Max](docs/assets/m4-max-decode-replay.gif)
+
+The GIF replays one Markdown-table prompt at the recorded token times. It starts at the first output token.
+The values below summarize the five general and five structured prompts.
+
+<details>
+<summary>Exact results and test conditions</summary>
+
+| Model | Deployment tested | General decode | Structured decode | Peak memory (GB) |
+|---|---|---:|---:|---:|
+| **Raon-1 mini** | **Raon Engine, 8 GiB expert cache, 2-bit head + DFlash2** | **121.2 tok/s** | **273.5 tok/s** | **14.74** |
+| Gemma 4 26B-A4B IT | MLX NVFP4 + BF16 Assistant | 79.08 tok/s | 134.29 tok/s | 19.50 |
+| Qwen3.6-35B-A3B | MLX NVFP4 + BF16 MTP | 103.63 tok/s | 119.66 tok/s | 25.68 |
+| Inkling 2 Mini | Atomic Engine IQ2_M + DSpark Q8_0 | 31.48 tok/s | 96.84 tok/s | 9.84 (RSS) |
+
+Each deployment used the same five general and five structured prompts, with 3,760 input tokens
+using its own tokenizer and 300 output tokens. Decode excludes prefill and the wait for the first
+token. All Raon speed results use the mean of three run medians on public code `fb5d0ad`. The other
+models use medians from one archived run each. Memory is in decimal GB. Raon, Gemma, and Qwen use macOS peak
+process footprint, with the highest of three runs shown for Raon. Inkling uses peak resident set
+size (RSS), a separate measure of memory resident in RAM.
+
+</details>
+
+[Per-Mac cache and option matrix](docs/mac-cache-matrix.md) ·
+[Same-prompt comparison](docs/benchmarks.md#m4-max-same-prompt-results)
+
+## Quality
+
+In the Q4_K_M cache-quality evaluation, an 8 GiB expert cache scored **96.5%** on GSM8K and **77.1%** pass@1 on
+LiveCodeBench v6. The internal Q4_K_M reference, with capacity for all experts, scored **96.1%**
+and **79.2%**, respectively.
+
+[Quality benchmarks by cache size](docs/quality-benchmarks.md) ·
+[Cache sizes and confidence intervals](docs/expert-cache.md#quality)
+
+## How it works
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/decode-dark.svg">
+  <img alt="Generating one token: router, expert cache hit or miss, background reads from the SSD" src="docs/decode-light.svg" width="100%">
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/prompt-dark.svg">
+  <img alt="Processing a prompt: cached experts computed in place, missing ones read 16 at a time" src="docs/prompt-light.svg" width="100%">
+</picture>
+
+- Raon-1 mini has 24 MoE layers with 128 routed experts each (6 used per token) plus a shared expert. The routed
+  experts are 14.5 GB of the 18.4 GB model.
+- They are read straight from the model's safetensors: one expert is six slices, read in parallel, each read covering
+  whole 16 KiB pages so that macOS does not keep the experts in its file cache.
+- Each layer keeps a fixed number of experts in memory, least recently used first out.
+- **Decoding:** a token uses only cached experts. A routed expert that is not cached gets weight 0 and the others are
+  scaled back to the original sum. After the token, the missing experts are read in the background and become usable
+  one token later, at a fixed delay, so the output does not depend on SSD timing.
+- **Prompts** use the exact experts. Cached experts are computed in place; missing ones are read 16 at a time into a
+  small buffer while the next layer's likely experts are read ahead. The result has the same bits as computing the
+  prompt on all experts at once.
+
+## Limitations
+
+- **Batch 1, text only.** One request at a time; no vision input.
+- **Not the original model token for token.** Dropping uncached experts trades a small quality risk for speed. What
+  is cached depends on earlier requests, so a repeated request on a warm cache can give another answer.
+- **Head and draft after long prompts.** After an 8K-token prompt, `--two-stage-head` and `--draft` can give other
+  tokens than plain decoding, also with the whole model in memory. Long contexts often have near-ties between the top
+  two logits, and the 2-bit stage or the draft's checking kernels can break them the other way.
+- **SSD speed matters.** Small caches and long prompts read more from the SSD.
+- **A one-token call takes the decode path.** A new chat turn that adds a single token is processed with the decode
+  rules.
+
+## License
+
+MIT, see [LICENSE](LICENSE). The model weights are distributed by KRAFTON under their own license on Hugging Face.
+
+## Citation
+
+```bibtex
+@software{raon_turbo_2026,
+  title  = {Raon Engine: expert offloading for Raon-1 mini on Apple silicon},
+  author = {{KRAFTON}},
+  year   = {2026},
+  url    = {https://github.com/krafton-ai/raon-turbo}
+}
+```
+
+## Acknowledgements
+
+Built on [MLX](https://github.com/ml-explore/mlx) and [mlx-lm](https://github.com/ml-explore/mlx-lm) by Apple, and
+the [Raon-1 mini](https://huggingface.co/KRAFTON/Raon-1-mini-mlx) model by KRAFTON.
