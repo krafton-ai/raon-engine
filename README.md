@@ -119,7 +119,7 @@ and **79.2%**, respectively.
 
 ## Limitations
 
-- **Batch 1, text only.** One request at a time; no vision input.
+- **Text only.** The server defaults to Batch 1. [Experimental batching](docs/usage.md#experimental-batching) is opt-in.
 - **Not the original model token for token.** Dropping uncached experts trades a small quality risk for speed. What
   is cached depends on earlier requests, so a repeated request on a warm cache can give another answer.
 - **Head and draft after long prompts.** After an 8K-token prompt, `--two-stage-head` and `--draft` can give other

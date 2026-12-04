@@ -270,8 +270,19 @@ class Offload:
         self.stash, self.ahead, self.router32 = {}, {}, {}
         self.stash_all = None  # turbo: this token's ids of all layers in one array (started at the last MoE layer)
         self._verify_slot_reads = None
+        self._batch_decode = False
         self.copier = ThreadPoolExecutor(COPY_THREADS) if prompt_mode == "scratch" else None
         self._patch(G)
+
+    def decode_batch(self, model, inputs, cache):
+        """Run one decode step for equal-position requests sharing this expert cache."""
+        if inputs.ndim != 2 or inputs.shape[0] < 2 or inputs.shape[1] != 1:
+            raise ValueError("decode_batch expects multiple single-token rows")
+        self._batch_decode = True
+        try:
+            return model(inputs, cache=cache)
+        finally:
+            self._batch_decode = False
 
     def _patch(self, G):
         """Patch the package's MoE classes; each patched call finds its Offload through the layer's cache."""
@@ -332,7 +343,7 @@ class Offload:
             out, weights = cached(moe, c, x, indices, weights)
             shared = moe.shared_experts(x)
             # decode and draft verification: the GPU starts this layer while Python builds the next
-            if x32.size // x32.shape[-1] == 1 or verifying():
+            if x32.size // x32.shape[-1] == 1 or c.owner._batch_decode or verifying():
                 mx.async_eval(out, weights, shared)
             return out, weights, shared
 
@@ -342,14 +353,13 @@ class Offload:
             draft verification rows take this path too (otherwise they would go through the exact prompt path)."""
             c = getattr(moe.switch_mlp, "_off", None)
             rows = x.size // x.shape[-1]
-            if c is None or (rows != 1 and not verifying()):
+            if c is None or (rows != 1 and not c.owner._batch_decode and not verifying()):
                 return MoE._orig_forward(moe, x)  # prompts: exact experts through sorted_down
             if c.layer == c.owner.order[0]:
                 c.owner.boundary()
             indices, weights = route_bonus(moe.gate, x) if rows == 1 else route_rows(moe.gate, x)
             out, weights = cached(moe, c, x, indices, weights)
-            if rows == 1 or verifying():
-                mx.async_eval(out, weights)  # as in parts()
+            mx.async_eval(out, weights)  # as in parts()
             if moe.shared_experts is not None:
                 return G["_moe_combine"](out, weights, moe.shared_experts(x))
             return G["_moe_sum"](out, weights, x)

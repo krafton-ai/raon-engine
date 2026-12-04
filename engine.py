@@ -38,12 +38,17 @@ def prefill(model, ids, cache, chunk):
     """Prompt in pieces of `chunk` tokens. Each piece reads the experts it uses again, so small pieces are slower
     and save little memory. Only the caches are evaluated: the prompt's logits are never computed. A last piece of
     one token is joined to the one before (a one-token call would take the decode path)."""
-    step = chunk if chunk and chunk > 0 else len(ids)
-    starts = list(range(0, len(ids), step))
-    if len(starts) > 1 and len(ids) - starts[-1] == 1:
+    prefill_rows(model, [ids], cache, chunk)
+
+
+def prefill_rows(model, rows, cache, chunk):
+    length = len(rows[0])
+    step = chunk if chunk and chunk > 0 else length
+    starts = list(range(0, length, step))
+    if len(starts) > 1 and length - starts[-1] == 1:
         starts.pop()
-    for i, j in zip(starts, starts[1:] + [len(ids)]):
-        model(mx.array([ids[i:j]]), cache=cache)
+    for i, j in zip(starts, starts[1:] + [length]):
+        model(mx.array([row[i:j] for row in rows]), cache=cache)
         mx.eval([c.state for c in cache])
 
 
@@ -162,6 +167,72 @@ class Engine:
         except BaseException:  # e.g. the client went away: the cache state is unknown
             self.reset()
             raise
+
+    def run_batch(self, prompts, limits, cancelled, on_text, on_done):
+        """Decode equal-length greedy requests. Callbacks are indexed by batch row."""
+        if self.gen is not None or self.two_stage_head:
+            raise ValueError("experimental batching requires the standard head and no draft")
+        size = len(prompts)
+        if size < 2 or len(prompts[0]) < 3 or any(len(p) != len(prompts[0]) for p in prompts):
+            raise ValueError("experimental batching requires at least two equal-length prompts")
+        if len(limits) != size or any(limit < 1 for limit in limits):
+            raise ValueError("experimental batching requires one positive token limit per row")
+        # The previous single conversation can no longer be reused after a batched call.
+        self.reset()
+        cache = self.cache
+        outputs = [[] for _ in prompts]
+        shown = [""] * size
+        active = [not cancelled(row) for row in range(size)]
+        current = [p[-1] for p in prompts]
+        greedy = self.G["_greedy_row"]
+        finished = []
+        try:
+            t = time.perf_counter()
+            prefill_rows(self.model, [p[:-1] for p in prompts], cache, self.prefill_chunk)
+            t_pre = time.perf_counter() - t
+            start = time.perf_counter()
+            while any(active):
+                active = [running and not cancelled(row) for row, running in enumerate(active)]
+                if not any(active):
+                    break
+                logits = self.off.decode_batch(self.model, mx.array([[y] for y in current]), cache)
+                current = mx.stack([greedy(logits[row, -1]) for row in range(size)]).tolist()
+                for row, y in enumerate(current):
+                    if not active[row] or cancelled(row):
+                        active[row] = False
+                        continue
+                    out = outputs[row]
+                    eos = y in self.eos
+                    if not eos:
+                        out.append(y)
+                    text = self.tok.decode(out)
+                    done = eos or len(out) == limits[row]
+                    if (done or not text.endswith("\ufffd")) and text.startswith(shown[row]):
+                        if len(text) > len(shown[row]):
+                            on_text(row, text[len(shown[row]):])
+                        shown[row] = text
+                    if done:
+                        active[row] = False
+                        duration = max(time.perf_counter() - start, 1e-9)
+                        result = dict(text=text, finish_reason="stop" if eos else "length",
+                                      prompt_tokens=len(prompts[row]), reused_tokens=0,
+                                      prefilled_tokens=len(prompts[row]), completion_tokens=len(out),
+                                      prefill_s=round(t_pre, 3), decode_tok_s=round(len(out) / duration, 1),
+                                      batch_size=size)
+                        finished.append((row, result))
+                if any(active):
+                    for row, result in finished:
+                        on_done(row, result)
+                    finished.clear()
+        finally:
+            try:
+                self.off.finish()
+            finally:
+                self.reset()
+                del cache
+                mx.clear_cache()
+        for row, result in finished:
+            on_done(row, result)
 
     def _tokens(self, first, max_tokens, temperature, top_p):
         """The decode loop on the conversation's KV cache: yields token ids, starting by feeding `first`."""

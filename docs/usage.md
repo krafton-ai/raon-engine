@@ -76,9 +76,27 @@ curl http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/jso
 | `--model`, `--revision` | see `engine.py` | model location |
 | `--prompt`, `--system` | | `generate.py`: one question and exit; a system message |
 | `--host`, `--port` | 127.0.0.1, 8080 | `server.py` |
+| `--experimental-batch` | off | `server.py` |
+| `--max-batch-size` | 8 | `server.py` (experimental batching only) |
 
 The reasoning effort steers the model through a vector added in a few layers. It mostly changes how long the model
 thinks, so it shows when thinking is on.
+
+### Experimental batching
+
+```sh
+venv/bin/python server.py --expert-cache-gb 8 --experimental-batch --max-batch-size 4
+```
+
+The worker groups eligible requests that arrive within a 10 ms window, up to the configured cap
+(default 8). They must use greedy decoding, the same tokenized prompt length, default reasoning effort
+and no custom stop strings. Other requests use the single-request path. The flag requires the standard head and DFlash2 off.
+
+Clients use the usual completion or chat endpoints and receive their own text, finish reason
+and token counts. A batched response reports its actual `batch_size` in its server-side request metrics and
+in the `offload` object of a non-streaming response. The set of rows stays fixed until every request in the batch ends. Batched calls start with fresh
+conversation state and share the expert cache, so generation may differ from single-request results.
+Prompts eligible for conversation prefix reuse run individually.
 
 ## Faster decoding
 

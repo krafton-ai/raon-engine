@@ -1,4 +1,4 @@
-"""OpenAI-compatible HTTP server for Raon-1 mini with expert offload (one request at a time).
+"""OpenAI-compatible HTTP server for Raon-1 mini with expert offload.
 
   python server.py --expert-cache-gb 8 --port 8080
   curl http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' \\
@@ -9,7 +9,8 @@ POST /v1/chat/completions and POST /v1/completions (stream true/false; max_token
 Clients send the whole conversation each time; when it continues the previous one (same earlier messages and the
 previous answer unchanged), only the new messages are prefilled (like llama.cpp's prompt cache). Requests are served
 one after another (batch 1) by one worker thread that owns the model (MLX GPU streams belong to the thread that
-created them); HTTP threads hand requests to it and relay its output. One conversation is cached at a time."""
+created them); HTTP threads hand requests to it and relay its output. One conversation is cached at a time.
+Use --experimental-batch to opt into request batching."""
 import argparse, json, queue, sys, threading, time, uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -42,20 +43,91 @@ class Worker(threading.Thread):
             return
         finally:
             self.ready.set()
+        pending = None
         while True:
-            is_chat, inp, gen, out, cancel = self.jobs.get()
-            if cancel.is_set():
+            job = self.jobs.get() if pending is None else pending
+            pending = None
+            if job[4].is_set():
                 continue
+            if self.args.experimental_batch and (prompt := self._batch_prompt(job)) is not None:
+                jobs, prompts = [job], [prompt]
+                deadline = time.monotonic() + 0.01
+                while len(jobs) < self.args.max_batch_size:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    try:
+                        candidate = self.jobs.get(timeout=remaining)
+                    except queue.Empty:
+                        break
+                    if candidate[4].is_set():
+                        continue
+                    row = self._batch_prompt(candidate)
+                    if row is None or len(row) != len(prompt):
+                        pending = candidate
+                        break
+                    jobs.append(candidate)
+                    prompts.append(row)
+                live = [(j, p) for j, p in zip(jobs, prompts) if not j[4].is_set()]
+                if len(live) > 1:
+                    self._run_batch(*zip(*live))
+                elif live:
+                    self._run_single(live[0][0])
+                continue
+            self._run_single(job)
 
-            def on_text(s):
-                if cancel.is_set():
-                    raise Cancelled()
-                out.put(("text", s))
-            try:
-                fn = self.eng.chat if is_chat else self.eng.complete
-                out.put(("done", fn(inp, on_text=on_text, **gen)))
-            except Exception as e:
-                out.put(("error", e))
+    def _batch_prompt(self, job):
+        is_chat, inp, gen, _, cancel = job
+        if (cancel.is_set() or not gen["temperature"] <= 0 or any(gen["stop"])
+                or gen.get("reasoning_effort") is not None or self.eng.effort != self.eng.default_effort):
+            return None
+        try:
+            text = self.eng.render(inp, gen.get("enable_thinking")) if is_chat else inp
+            if not text or (self.eng.cache_text and text.startswith(self.eng.cache_text)):
+                return None  # keep prefix reuse on the existing single-request path
+            ids = self.eng.encode(text)
+            return ids if len(ids) >= 3 else None
+        except Exception:
+            return None  # the ordinary path reports the error to its own client
+
+    def _run_single(self, job):
+        is_chat, inp, gen, out, cancel = job
+        if cancel.is_set():
+            return
+
+        def on_text(s):
+            if cancel.is_set():
+                raise Cancelled()
+            out.put(("text", s))
+
+        try:
+            fn = self.eng.chat if is_chat else self.eng.complete
+            out.put(("done", fn(inp, on_text=on_text, **gen)))
+        except Exception as e:
+            out.put(("error", e))
+
+    def _run_batch(self, jobs, prompts):
+        limits = [job[2]["max_tokens"] for job in jobs]
+        completed = set()
+
+        def cancelled(row):
+            return jobs[row][4].is_set()
+
+        def on_text(row, piece):
+            if not cancelled(row):
+                jobs[row][3].put(("text", piece))
+
+        def on_done(row, result):
+            completed.add(row)
+            if not cancelled(row):
+                jobs[row][3].put(("done", result))
+
+        try:
+            self.eng.run_batch(prompts, limits, cancelled, on_text, on_done)
+        except Exception as e:
+            for row, job in enumerate(jobs):
+                if row not in completed and not cancelled(row):
+                    job[3].put(("error", e))
 
     def submit(self, is_chat, inp, gen):
         out, cancel = queue.Queue(), threading.Event()
@@ -211,7 +283,13 @@ def main():
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8080)
     ap.add_argument("--max-tokens", type=positive_int, default=1024, help="default when a request gives none")
+    ap.add_argument("--experimental-batch", action="store_true",
+                    help="group compatible greedy requests (experimental)")
+    ap.add_argument("--max-batch-size", type=int, choices=range(2, 9), default=8,
+                    help="maximum requests per experimental batch (default: 8)")
     a = ap.parse_args()
+    if a.experimental_batch and (a.draft or a.two_stage_head):
+        ap.error("--experimental-batch requires the standard head and no --draft")
     worker = Worker(a)
     worker.start()
     worker.ready.wait()
