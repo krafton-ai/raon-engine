@@ -38,7 +38,7 @@ venv/bin/python generate.py --expert-cache-gb 8 --two-stage-head --draft
 ### Experimental server batching
 
 ```sh
-venv/bin/python server.py --experimental-batch --max-batch-size 4
+venv/bin/python server.py --experimental-batch --decode-concurrency 4
 ```
 
 The server defaults to Batch 1. The flag groups compatible greedy requests up to the configured cap

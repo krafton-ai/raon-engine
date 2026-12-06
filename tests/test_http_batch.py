@@ -1,3 +1,4 @@
+import sys
 import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -10,7 +11,7 @@ import server
 
 class WorkerTests(unittest.TestCase):
     def start(self, flag, requests, cap=8):
-        worker = server.Worker(SimpleNamespace(experimental_batch=flag, max_batch_size=cap))
+        worker = server.Worker(SimpleNamespace(experimental_batch=flag, decode_concurrency=cap))
         fake = Mock(effort=None, default_effort=None, cache_text="")
         fake.encode.side_effect = lambda text: list(range(len(text)))
         fake.complete.return_value = {"text": "single"}
@@ -31,6 +32,12 @@ class WorkerTests(unittest.TestCase):
         outputs, fake = self.start(False, [("abc", {}), ("def", {})])
         self.assertEqual([data["text"] for _, data in outputs], ["single", "single"])
         fake.run_batch.assert_not_called()
+
+    def test_concurrency_one_uses_single_path(self):
+        outputs, fake = self.start(True, [("abc", {}), ("def", {})], cap=1)
+        self.assertEqual([data["text"] for _, data in outputs], ["single", "single"])
+        fake.run_batch.assert_not_called()
+        fake.encode.assert_not_called()
 
     def test_equal_length_requests_batch(self):
         outputs, fake = self.start(True, [("abc", {}), ("def", {"max_tokens": 8})])
@@ -53,6 +60,18 @@ class WorkerTests(unittest.TestCase):
                 self.assertEqual([call.args[0] for call in fake.complete.call_args_list],
                                  [text for text, _ in requests])
                 fake.run_batch.assert_not_called()
+
+
+class BatchCLIOptionsTests(unittest.TestCase):
+    def test_concurrency_aliases(self):
+        for option in ("--decode-concurrency", "--max-num-seqs", "--max-batch-size"):
+            with self.subTest(option=option), patch.object(sys, "argv", ["server.py", option, "4"]):
+                with patch.object(server, "Worker", side_effect=RuntimeError("after parsing")) as worker:
+                    with self.assertRaisesRegex(RuntimeError, "after parsing"):
+                        server.main()
+                args = worker.call_args.args[0]
+                self.assertEqual(args.decode_concurrency, 4)
+                self.assertFalse(args.experimental_batch)
 
 
 class EngineBatchTests(unittest.TestCase):

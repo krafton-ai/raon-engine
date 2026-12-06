@@ -43,16 +43,17 @@ class Worker(threading.Thread):
             return
         finally:
             self.ready.set()
+        batching = self.args.experimental_batch and self.args.decode_concurrency > 1
         pending = None
         while True:
             job = self.jobs.get() if pending is None else pending
             pending = None
             if job[4].is_set():
                 continue
-            if self.args.experimental_batch and (prompt := self._batch_prompt(job)) is not None:
+            if batching and (prompt := self._batch_prompt(job)) is not None:
                 jobs, prompts = [job], [prompt]
                 deadline = time.monotonic() + 0.01
-                while len(jobs) < self.args.max_batch_size:
+                while len(jobs) < self.args.decode_concurrency:
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         break
@@ -285,10 +286,11 @@ def main():
     ap.add_argument("--max-tokens", type=positive_int, default=1024, help="default when a request gives none")
     ap.add_argument("--experimental-batch", action="store_true",
                     help="group compatible greedy requests (experimental)")
-    ap.add_argument("--max-batch-size", type=int, choices=range(2, 9), default=8,
-                    help="maximum requests per experimental batch (default: 8)")
+    ap.add_argument("--decode-concurrency", "--max-num-seqs", "--max-batch-size",
+                    type=int, choices=range(1, 9), default=8,
+                    help="maximum requests per experimental decode batch (default: 8; 1 runs sequentially)")
     a = ap.parse_args()
-    if a.experimental_batch and (a.draft or a.two_stage_head):
+    if a.experimental_batch and a.decode_concurrency > 1 and (a.draft or a.two_stage_head):
         ap.error("--experimental-batch requires the standard head and no --draft")
     worker = Worker(a)
     worker.start()

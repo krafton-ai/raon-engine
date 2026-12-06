@@ -5,10 +5,10 @@
 Experimental batching is off by default. Start the server with the standard head and DFlash2 disabled:
 
 ```sh
-venv/bin/python server.py --expert-cache-gb 8 --experimental-batch --max-batch-size 4
+venv/bin/python server.py --expert-cache-gb 8 --experimental-batch --decode-concurrency 4
 ```
 
-The worker collects compatible requests for up to 10 ms. The cap accepts 2–8 and defaults to 8.
+The worker collects compatible requests for up to 10 ms. The cap accepts 1–8 and defaults to 8. A cap of 1 runs requests sequentially.
 Eligible requests use greedy decoding, equal tokenized prompt lengths, the server's default reasoning
 effort and no custom stop strings. Other requests use the single-request path. The batch membership is
 fixed during generation. Each request has its own conversation state, and the batch shares the expert cache.
