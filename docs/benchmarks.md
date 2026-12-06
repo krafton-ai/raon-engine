@@ -2,6 +2,8 @@
 
 [README](../README.md#speed) · [Raon cache and option matrix](mac-cache-matrix.md) · [Expert cache and memory](expert-cache.md)
 
+[Experimental batch speed and quality by cache size](batching.md)
+
 ## Same-prompt comparison across Macs
 
 [M1 Pro](#m1-pro-same-prompt-results) · [M4 Pro](#m4-pro-same-prompt-results) · [M4 Max](#m4-max-same-prompt-results)

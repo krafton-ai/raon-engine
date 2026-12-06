@@ -35,6 +35,15 @@ venv/bin/python generate.py --expert-cache-gb 8 --two-stage-head --draft
 
 [CLI options, Python API and OpenAI-compatible server](docs/usage.md)
 
+### Experimental server batching
+
+```sh
+venv/bin/python server.py --experimental-batch --max-batch-size 4
+```
+
+The server defaults to Batch 1. The flag groups compatible greedy requests up to the configured cap
+and requires the standard head with DFlash2 off. [Batch speed and quality by cache size](docs/batching.md)
+
 ## Choosing the cache size
 
 - **Quality first:** Aim for **8 GiB or more**. At 8 GiB, GSM8K accuracy was close to the fully loaded reference.

@@ -98,6 +98,8 @@ in the `offload` object of a non-streaming response. The set of rows stays fixed
 conversation state and share the expert cache, so generation may differ from single-request results.
 Prompts eligible for conversation prefix reuse run individually.
 
+[Batch speed and quality by cache size](batching.md)
+
 ## Faster decoding
 
 - `--two-stage-head`: a 2-bit copy of the output head, shipped with the model, picks the candidate tokens; the exact
