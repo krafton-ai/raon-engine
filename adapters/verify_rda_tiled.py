@@ -4,6 +4,8 @@ from functools import lru_cache
 import mlx.core as mx
 from mlx_lm.models.gated_delta import gated_delta_kernel
 
+from adapters.verify_rda_replay import replay_delta
+
 
 # Adapted from the vector gate kernel in MLX LM (Copyright © 2025 Apple Inc.).
 # MIT License: Copyright © 2023 Apple Inc.
@@ -98,36 +100,62 @@ _PACKED_WITH_DELTA = _PACKED_SOURCE.replace(
 )
 
 
-@lru_cache(maxsize=3)
-def _kernel(packed, save_delta):
-    if save_delta:
+_PACKED_STATE_WRITE = """for (uint row = 0; row < Tile; ++row) {
+    const uint offset = (head * Values + first_value + row) * 128 + first_key;
+    reinterpret_cast<device float4*>(state_out)[offset / 4] = state[row];
+}
+"""
+
+_PACKED_DEFERRED_STATE = _PACKED_WITH_DELTA.removesuffix(_PACKED_STATE_WRITE).replace(
+    "if (lane == 0 && t + 1 < Steps) delta_out[vo + row] = delta;",
+    "if (lane == 0) delta_out[vo + row] = delta;",
+)
+
+
+@lru_cache(maxsize=4)
+def _kernel(packed, save_delta, defer_state=False):
+    if defer_state:
+        name, source = "raon_verify_rda_deferred_state", _PACKED_DEFERRED_STATE
+        outputs = ["y", "delta_out"]
+    elif save_delta:
         name, source = "raon_verify_rda_packed_delta", _PACKED_WITH_DELTA
+        outputs = ["y", "state_out", "delta_out"]
     elif packed:
         name, source = "raon_verify_rda_packed", _PACKED_SOURCE
+        outputs = ["y", "state_out"]
     else:
         name, source = "raon_verify_rda_tiled", _SOURCE
-    outputs = ["y", "state_out", "delta_out"] if save_delta else ["y", "state_out"]
+        outputs = ["y", "state_out"]
     return mx.fast.metal_kernel(
         name=name, input_names=["q", "k", "v", "g", "beta", "state_in"],
         output_names=outputs, source=source,
     )
 
 
-def tiled_update(q, k, v, g, beta, state, tile=2, *, packed=False, save_delta=False):
+def tiled_update(q, k, v, g, beta, state, tile=2, *, packed=False, save_delta=False, defer_state=False):
     _, steps, key_heads, _ = k.shape
     value_heads, values = v.shape[2:]
     shapes = [v.shape, state.shape]
     dtypes = [q.dtype, state.dtype]
-    if save_delta:
+    if defer_state:
+        shapes = [v.shape, v.shape]
+        dtypes = [q.dtype, mx.float32]
+    elif save_delta:
         shapes.append((1, steps - 1, value_heads, values))
         dtypes.append(mx.float32)
-    return _kernel(packed, save_delta)(
+    outputs = _kernel(packed, save_delta, defer_state)(
         inputs=[q, k, v, g, beta, state],
         template=[("Tile", tile), ("Steps", steps), ("KeyHeads", key_heads),
                   ("ValueHeads", value_heads), ("Values", values)],
         grid=(32, values // tile, value_heads), threadgroup=(32, 4, 1),
         output_shapes=shapes, output_dtypes=dtypes,
     )
+    if defer_state:
+        y, delta = outputs
+        # A rollback replaces the full state without evaluating it. On full
+        # acceptance the exact rank updates materialize it when first read.
+        return y, replay_delta(k, g, delta, state, steps), delta[:, :-1]
+    return outputs
 
 
 def use_tiled_verify_rda(generator, package, *, packed=False, reuse_delta=False):
@@ -160,7 +188,9 @@ def use_tiled_verify_rda(generator, package, *, packed=False, reuse_delta=False)
                 return y, out, None
 
             y, out, delta = package["_verify_kernel_try"](
-                name, signature, lambda: tiled_update(q, k, v, g, beta, state, packed=True, save_delta=True),
+                name, signature,
+                lambda: tiled_update(q, k, v, g, beta, state, packed=True, save_delta=True,
+                                     defer_state=q.shape[1] <= 8),
                 fallback,
             )
             # Rollback never uses the last row of a verification.

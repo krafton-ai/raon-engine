@@ -11,9 +11,33 @@ previous answer unchanged), only the new messages are prefilled (like llama.cpp'
 one after another (batch 1) by one worker thread that owns the model (MLX GPU streams belong to the thread that
 created them); HTTP threads hand requests to it and relay its output. One conversation is cached at a time.
 Use --experimental-batch to opt into request batching."""
-import argparse, json, queue, sys, threading, time, uuid
+import argparse, json, os, queue, subprocess, sys, threading, time, uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+
+def _tune_metal_submission():
+    """Set draft submission thresholds before MLX snapshots its environment (measured on M4 Max; used on every
+    Apple silicon Mac)."""
+    ops, memory = "MLX_MAX_OPS_PER_BUFFER", "MLX_MAX_MB_PER_BUFFER"
+    if sys.platform != "darwin" or ops in os.environ or memory in os.environ:
+        return
+    try:
+        chip = subprocess.run(
+            ["/usr/sbin/sysctl", "-n", "machdep.cpu.brand_string"],
+            capture_output=True, text=True, check=False,
+        )
+    except OSError:
+        return
+    if chip.returncode == 0 and chip.stdout.strip().startswith("Apple M"):
+        os.environ[ops] = "12"
+        os.environ[memory] = "12"
+
+
+if __name__ == "__main__":
+    bootstrap = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    bootstrap.add_argument("--draft", action="store_true")
+    if bootstrap.parse_known_args()[0].draft:
+        _tune_metal_submission()
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from engine import EFFORTS, validate_top_k

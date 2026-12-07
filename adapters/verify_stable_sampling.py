@@ -231,6 +231,23 @@ def use_stable_verify_sampling(generator, package):
         # The package's overlap path also prepares the next draft context.
         if (not generator.overlap and 2 <= rows <= 24 and 0 < sp.top_k <= 64
                 and logits.shape[-1] == 259840 and key.shape == (2,) and key.dtype == mx.uint32):
+            if mx.__version__ == "0.32.4" and 0 < sp.top_p <= 1:
+                ranked = try_kernel(
+                    "verify_raw_ranked_probabilities", (rows, logits.shape[-1]),
+                    lambda: verify_sparse_softmax.ranked_candidates(logits[:rows], sp),
+                    lambda: None,
+                )
+                if ranked is not None and ranked[0].shape == (rows, 64):
+                    result = try_kernel(
+                        "verify_native_filter_and_draw", (rows, sp.top_k, sp.top_p < 1),
+                        lambda: verify_draw.filtered_draw(
+                            *ranked, mx.array(prop, mx.uint32), key, sp.top_k, sp.top_p,
+                        ),
+                        lambda: None,
+                    )
+                    if result is not None:
+                        kept, token, _, _ = result.tolist()
+                        return kept, token, None, result[2:]
             ids, weights = candidates(logits[:rows].astype(mx.float32), sp)
             if ids is not None and ids.shape == (rows, 64):
                 result = try_kernel(

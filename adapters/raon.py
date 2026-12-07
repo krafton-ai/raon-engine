@@ -278,6 +278,9 @@ def draft_generator(G, model, pkg, offload=True, prompt_cache_gb=None, offloader
             use_fused_single_rda(gen, G)
             use_fused_draft_convolution(gen.draft, G, compile_phases=True)
             metal = mx.default_device() == mx.gpu
+            if metal and getattr(mx, "__version__", None) == "0.32.4":
+                from adapters.draft_attention_epilogue import use_fused_draft_attention_epilogue
+                use_fused_draft_attention_epilogue(gen.draft, G)
             use_batched_verify_mla(
                 gen, G, fuse_rotary=True, fuse_value=True,
                 pair_long_rows=metal and prompt_cache_gb is not None and prompt_cache_gb <= 0.625,

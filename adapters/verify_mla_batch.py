@@ -4,6 +4,7 @@ from functools import lru_cache, wraps
 import mlx.core as mx
 
 from adapters.verify_mla_long import eligible as long_eligible, prepare as prepare_long, verify as verify_long
+from adapters.verify_rda_projection import setup_mla_output_projection
 
 
 @lru_cache(maxsize=4)
@@ -97,6 +98,7 @@ def use_batched_verify_mla(generator, package, *, fuse_rotary=False, fuse_value=
     if fuse_value:
         from adapters.verify_mla_value import fused_value
     long_kernels = prepare_long(package) if fuse_value else None
+    output_projection = setup_mla_output_projection(package)
     cls, verify = package["MLA"], generator._verify
     select, regular_block = package["_mlx_gemm_plan"], package["_mlx_regular_bk"]
     project, bound_cache, decode = package["_project"], package["_bound_cache_graph"], package["_decode_sdpa"]
@@ -107,7 +109,8 @@ def use_batched_verify_mla(generator, package, *, fuse_rotary=False, fuse_value=
 
         def batched(layer, x, mask=None, cache=None, fold_scale=False):
             if long_kernels is not None and long_eligible(package, layer, x, cache):
-                return verify_long(package, long_kernels, layer, x, cache, pair_rows=pair_long_rows)
+                return verify_long(package, long_kernels, layer, x, cache, pair_rows=pair_long_rows,
+                                   output_projection=output_projection)
             batch, rows, _ = x.shape
             if (not package["_STATE"].verify or batch != 1 or not 2 <= rows <= 24 or x.dtype != mx.bfloat16
                     or type(cache) is not package["KVCache"] or not isinstance(cache.offset, int)
@@ -168,7 +171,7 @@ def use_batched_verify_mla(generator, package, *, fuse_rotary=False, fuse_value=
             result = attended.transpose(0, 2, 1, 3).reshape(batch, rows, -1)
             if gate:
                 result = result * mx.sigmoid(gate[0])
-            return layer.o_proj(result)
+            return layer.o_proj(result) if output_projection is None else output_projection(layer.o_proj, result)
 
         cls.__call__ = batched
         try:

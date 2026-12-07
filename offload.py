@@ -300,7 +300,9 @@ class Offload:
 
     def _patch(self, G):
         """Patch the package's MoE classes; each patched call finds its Offload through the layer's cache."""
-        from adapters.verify_expert_reduce import reduce_single_token
+        from adapters.verify_expert_reduce import reduce_experts, reduce_single_token
+
+        wide_metal_router = mx.default_device() == mx.gpu and getattr(mx, "__version__", None) == "0.32.4"
 
         MSG, MoE = adapter.patch_classes(G)
         if not hasattr(MSG, "_orig_sorted_down"):
@@ -332,6 +334,30 @@ class Offload:
                 reduced = reduce_single_token(G, sw, x, slots, weights)
                 if reduced is not None:
                     return (*reduced, moe.shared_experts(x)) if with_shared else reduced
+            if wide_metal_router and x.shape[0] == 1 and 9 <= x.shape[1] <= 16 and verifying():
+                if with_shared and moe.shared_experts is not None:
+                    gate = getattr(off, "_wide_combined_gate", None)
+                    if gate is None:
+                        from adapters.verify_combined_expert_gate import CombinedExpertGate
+
+                        gate = off._wide_combined_gate = CombinedExpertGate(G)
+                    activation = gate.project(moe, x, slots, sw.gate_up.global_scale)
+                    if activation is not None:
+                        from adapters.verify_expert_major_down import project_down
+
+                        routed, shared, plan = activation
+                        down = sw.down_proj
+                        values = project_down(G["_QMV_HEADER"], routed, down["weight"], down["scales"],
+                                              down.global_scale, plan, None, packed_plan=True)
+                        values = values.reshape(*weights.shape, down["weight"].shape[1])
+                        return values, weights, gate.shared_down(moe, shared, x.shape[1])
+                projected = reduce_experts(
+                    G, sw, x, slots, weights, fuse_activation=True, indexed_input=True,
+                    split_projection=True, defer_sum=True,
+                )
+                if projected is not None and projected[1] is weights:
+                    out = projected[0]
+                    return (out, weights, moe.shared_experts(x)) if with_shared else (out, weights)
             object.__setattr__(sw, "_bypass", True)
             try:
                 out = sw(x, slots)
@@ -343,13 +369,19 @@ class Offload:
             """The router on one row, with the cache bonus (_bias32) in place of the plain correction bias."""
             return adapter.route_with_bias(G, g, xr, getattr(g, "_bias32", None))
 
-        def route_rows(g, x):
-            """Several rows (draft verification): each row routed as one decode token with the cache bonus."""
+        def route_rows(cache, gate, x):
+            """Route verification rows with the same scores and cache bonus as decode."""
+            if wide_metal_router and x.shape[0] == 1 and 9 <= x.shape[1] <= 16 and G["_exact_enabled"]():
+                routed = adapter.route_verify_cached(G, gate, x, getattr(gate, "_bias32", None),
+                                                     cache.table_mx, cache.dummy_mx)
+                if routed is not None:
+                    indices, slots, weights = routed
+                    return indices, weights, slots
             xs = x.reshape(-1, 1, x.shape[-1])
-            rs = [route_bonus(g, xs[i:i + 1]) for i in range(xs.shape[0])]
+            rs = [route_bonus(gate, xs[i:i + 1]) for i in range(xs.shape[0])]
             indices = mx.concatenate([r[0].reshape(1, -1) for r in rs], 0).reshape(*x.shape[:-1], -1)
             weights = mx.concatenate([r[1].reshape(1, -1) for r in rs], 0).reshape(*x.shape[:-1], -1)
-            return indices, weights
+            return indices, weights, None
 
         def verifying():
             return adapter.verifying(G)
@@ -364,7 +396,7 @@ class Offload:
             slots = None
             if rows > 1 and verifying():
                 # draft verification rows: the model's multi-row router would not see the cache bonus
-                indices, weights = route_rows(moe.gate, x32)
+                indices, weights, slots = route_rows(c, moe.gate, x32)
             else:
                 routed = None
                 if rows == 1 and c.owner.plain_decode and G["_exact_enabled"]():
@@ -391,9 +423,18 @@ class Offload:
                 return MoE._orig_forward(moe, x)  # prompts: exact experts through sorted_down
             if c.layer == c.owner.order[0]:
                 c.owner.start_token(x)
-            indices, weights = route_bonus(moe.gate, x) if rows == 1 else route_rows(moe.gate, x)
-            out, weights = cached(moe, c, x, indices, weights)
-            mx.async_eval(out, weights)  # as in parts()
+            if rows == 1:
+                indices, weights = route_bonus(moe.gate, x)
+                slots = None
+            else:
+                indices, weights, slots = route_rows(c, moe.gate, x)
+            if wide_metal_router and x.shape[0] == 1 and 9 <= rows <= 16 and moe.shared_experts is not None:
+                out, weights, shared = cached(moe, c, x, indices, weights, slots, with_shared=True)
+                mx.async_eval(out, weights, shared)
+                return G["_moe_combine"](out, weights, shared)
+            out, weights = cached(moe, c, x, indices, weights, slots)
+            if rows == 1 or verifying():
+                mx.async_eval(out, weights)  # as in parts()
             if moe.shared_experts is not None:
                 return G["_moe_combine"](out, weights, moe.shared_experts(x))
             return G["_moe_sum"](out, weights, x)

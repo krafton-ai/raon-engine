@@ -6,6 +6,56 @@ import mlx.core as mx
 from adapters.verify_rda_projection import setup_split_rda_projection
 
 
+_EPILOGUE = r"""
+constexpr uint Channels = 128;
+const uint lane = thread_index_in_simdgroup;
+const uint item = threadgroup_position_in_grid.x;
+const uint row = item / Heads;
+const uint head = item % Heads;
+const uint start = lane * 4;
+float v[4];
+float squares = 0.f;
+for (uint i = 0; i < 4; ++i) {
+    v[i] = float(values[item * Channels + start + i]);
+    squares += v[i] * v[i];
+}
+squares = simd_sum(squares);
+const float inv = metal::precise::rsqrt(squares / Channels + epsilon[0]);
+for (uint i = 0; i < 4; ++i) {
+    const uint channel = head * Channels + start + i;
+    const uint index = GateOffset + channel;
+    // Preserve the original BF16 rounding before sigmoid.
+    const float z = float(bfloat16_t(float(projected[row * ProjectionWidth + index]) * scale[index]));
+    const float e = 1.0f / (1.0f + metal::precise::exp(metal::abs(z)));
+    const float s = z < 0.f ? e : 1.0f - e;
+    const float normed = float(norm_weight[start + i]) * (v[i] * inv);
+    gated[item * Channels + start + i] = bfloat16_t(normed * s);
+}
+"""
+
+
+@lru_cache(maxsize=1)
+def _epilogue():
+    return mx.fast.metal_kernel(
+        name="raon_verify_rda_output_epilogue",
+        source=_EPILOGUE,
+        input_names=["values", "projected", "scale", "norm_weight", "epsilon"],
+        output_names=["gated"],
+    )
+
+
+def _fused_output(package, out, y, col, module, gate_offset):
+    _, length, heads, _ = out.shape
+    epsilon = package["cached_array"](module, "_verify_output_eps32",
+                                      lambda: mx.array([module.eps], dtype=mx.float32))
+    return _epilogue()(
+        inputs=[out, y, col, module.o_norm.weight, epsilon],
+        template=[("Heads", heads), ("GateOffset", gate_offset), ("ProjectionWidth", y.shape[-1])],
+        grid=(length * heads * 32, 1, 1), threadgroup=(32, 1, 1),
+        output_shapes=[out.shape], output_dtypes=[out.dtype],
+    )[0]
+
+
 @lru_cache(maxsize=1)
 def _kernel(source, header):
     begin = source.index("        for (int t = 0; t < KEEP; ++t)")
@@ -83,10 +133,21 @@ def _forward(package, kernel, module, x, cache, fold_scale, merged, *,
     # A rejected draft can restore its accepted convolution window from this signal.
     package["_STATE"].signals.append((signal, keep))
     next_conv = mx.contiguous(signal[:, -keep:, :])
-    scale = package["_scale_cast"]
     out, next_state = package["gated_delta_kernel"](q, k, v, g, beta, old_state, None)
-    gate = scale(y[..., og:ofa], col[og:ofa]).reshape(shape)
-    gated = package["_rda_out"](out, module.o_norm.weight, gate, module.eps).astype(x.dtype)
+
+    def separate_output():
+        gate = package["_scale_cast"](y[..., og:ofa], col[og:ofa]).reshape(shape)
+        return package["_rda_out"](out, module.o_norm.weight, gate, module.eps).astype(x.dtype)
+
+    if (split_projection is not None and 2 <= length <= 8 and dim == 128
+            and ofa - og == width and module.o_norm.weight.shape == (dim,)
+            and out.dtype == y.dtype == mx.bfloat16):
+        gated = package["_verify_kernel_try"](
+            "verify_rda_output_epilogue", (length, heads, y.shape[-1], og, module.o_norm.weight.dtype),
+            lambda: _fused_output(package, out, y, col, module, og), separate_output,
+        )
+    else:
+        gated = separate_output()
     cache.cache = [next_conv, next_state]
     cache.advance(length)
     package["_bound_cache_graph"](cache, ("lengths", "left_padding"))

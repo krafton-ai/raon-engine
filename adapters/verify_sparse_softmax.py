@@ -127,7 +127,7 @@ def _merge_kernel():
     )
 
 
-def candidate_probabilities(logits, sampling):
+def ranked_candidates(logits, sampling):
     scores = logits.astype(mx.float32) / sampling.temperature
     rows = scores.shape[0]
     peaks, stats = _stats_kernel()(
@@ -153,4 +153,9 @@ def candidate_probabilities(logits, sampling):
             grid=(rows * shards * 64, 1, 1), threadgroup=(shards * 64, 1, 1),
             output_shapes=[(rows, 64), (rows, 64)], output_dtypes=[mx.uint32, mx.float32],
         )
+    return ids, probabilities
+
+
+def candidate_probabilities(logits, sampling):
+    ids, probabilities = ranked_candidates(logits, sampling)
     return ids, _filter_weights(sampling.top_k, sampling.top_p)(probabilities)

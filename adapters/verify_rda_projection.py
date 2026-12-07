@@ -216,3 +216,46 @@ def setup_split_rda_projection(package):
         )
 
     return project
+
+
+@lru_cache(maxsize=1)
+def _scaled_projection_kernel(header):
+    source = _SOURCE.replace(
+        "bfloat16_t(left);", "bfloat16_t(float(bfloat16_t(left)) * global_scale[0]);",
+    ).replace(
+        "bfloat16_t(right);", "bfloat16_t(float(bfloat16_t(right)) * global_scale[0]);",
+    )
+    return mx.fast.metal_kernel(
+        name="raon_verify_mla_output_projection", source=source, header=header,
+        input_names=["x", "codes", "scales", "global_scale"], output_names=["out"],
+    )
+
+
+def setup_mla_output_projection(package):
+    linear = package.get("GlobalScaledLinear")
+    required = ("_MLX_QMV_SRC", "_MR_SRC", "_verify_kernel_try")
+    if linear is None or mx.default_device() != mx.gpu or any(k not in package for k in required):
+        return None
+    kernel = _scaled_projection_kernel("#define METAL_FUNC inline\n" + package["_MLX_QMV_SRC"] + package["_MR_SRC"])
+
+    def project(module, x):
+        rows = x.shape[1]
+        if (not isinstance(module, linear) or not 2 <= rows <= 8 or x.shape != (1, rows, 5120)
+                or x.dtype != mx.bfloat16 or module["weight"].shape != (2560, 640)
+                or module["weight"].dtype != mx.uint32 or module["scales"].shape != (2560, 320)
+                or module["scales"].dtype != mx.uint8
+                or module["global_scale"].size != 1 or module["global_scale"].dtype != mx.float32):
+            return module(x)
+
+        def run():
+            # Scale the product only after the original BF16 rounding.
+            return kernel(
+                inputs=[x, module["weight"], module["scales"], module["global_scale"].reshape(1)],
+                template=[("Rows", rows), ("Inputs", 5120), ("Outputs", 2560), ("Columns", 2), ("Groups", 10)],
+                grid=(32, 10 * 2560 // 2, 1), threadgroup=(32, 10, 1),
+                output_shapes=[(1, rows, 2560)], output_dtypes=[mx.bfloat16],
+            )[0]
+
+        return package["_verify_kernel_try"]("verify_mla_output_projection", rows, run, lambda: module(x))
+
+    return project

@@ -117,3 +117,78 @@ def draw(ids, weights, props, key):
         output_shapes=[(4,)], output_dtypes=[mx.uint32],
     )
     return result
+
+
+# Match MLX 0.32.4 short-row scan and sum order before consuming its RNG.
+_FILTER = r"""
+const device float* merged = weights + row * 64u;
+const float kth = merged[TopK - 1];
+const uint scan_start = lane * 4u;
+float kept[4] = {0.f, 0.f, 0.f, 0.f};
+if (lane < 16) {
+    for (uint j = 0; j < 4; ++j) {
+        const float value = merged[scan_start + j];
+        kept[j] = value >= kth ? value : 0.f;
+    }
+}
+float boundary = 0.f;
+if constexpr (Nucleus) {
+    float total = 0.f;
+    if (lane == 0) {
+        for (uint j = 0; j < 64; ++j) {
+            const float value = merged[j];
+            total = total + (value >= kth ? value : 0.f);
+        }
+    }
+    const float bound = simd_broadcast(total, 0) * top_p;
+    float cumulative[4] = {kept[0], kept[1], kept[2], kept[3]};
+    for (uint j = 1; j < 4; ++j) cumulative[j] += cumulative[j-1];
+    const float prior = simd_prefix_exclusive_sum(cumulative[3]);
+    uint count = 0;
+    if (lane < 16) {
+        for (uint j = 0; j < 4; ++j) count += uint(cumulative[j] + prior - kept[j] < bound);
+    }
+    count = simd_sum(count);
+    const float cutoff = merged[(count + 63u) % 64u];
+    boundary = cutoff >= kth ? cutoff : 0.f;
+}
+float total = 0.f;
+if (lane == 0) {
+    for (uint j = 0; j < 64; ++j) {
+        float value = merged[j];
+        value = value >= kth ? value : 0.f;
+        if constexpr (Nucleus) value = value >= boundary ? value : 0.f;
+        total = total + value;
+    }
+}
+total = simd_broadcast(total, 0);
+float va = weights[a] >= kth ? weights[a] : 0.f;
+float vb = weights[b] >= kth ? weights[b] : 0.f;
+if constexpr (Nucleus) {
+    va = va >= boundary ? va : 0.f;
+    vb = vb >= boundary ? vb : 0.f;
+}
+const float pa = va / total, pb = vb / total;
+"""
+
+
+@lru_cache(maxsize=1)
+def _filtered_kernel():
+    source = _SOURCE.replace("const float pa = weights[a], pb = weights[b];", _FILTER)
+    return mx.fast.metal_kernel(
+        name="raon_bounded_filter_and_draw", source=source, header=_HEADER,
+        input_names=["ids", "weights", "proposals", "keys", "top_p"],
+        output_names=["result"],
+    )
+
+
+def filtered_draw(ids, weights, props, key, top_k, top_p):
+    rows = ids.shape[0]
+    threads = rows * 32
+    result, = _filtered_kernel()(
+        inputs=[ids, weights, props, key, mx.array(top_p, mx.float32)],
+        template=[("Rows", rows), ("TopK", top_k), ("Nucleus", top_p < 1)],
+        grid=(threads, 1, 1), threadgroup=(threads, 1, 1),
+        output_shapes=[(4,)], output_dtypes=[mx.uint32],
+    )
+    return result

@@ -146,7 +146,7 @@ def _attention(package, kernels, q, relative, keys, position, offset, scale, *, 
     return output.reshape(1, rows, heads, 512).transpose(0, 2, 1, 3)
 
 
-def verify(package, kernels, layer, x, cache, *, pair_rows=False):
+def verify(package, kernels, layer, x, cache, *, pair_rows=False, output_projection=None):
     rows, heads = x.shape[1], layer.num_heads
     names = ("q_a_proj", "kv_a_proj_with_mqa", "g_proj") if layer.use_gate else ("q_a_proj", "kv_a_proj_with_mqa")
     qa, kva, *gate = package["_project"](layer, names, x)
@@ -198,4 +198,4 @@ def verify(package, kernels, layer, x, cache, *, pair_rows=False):
     output = attended.reshape(1, rows, -1)
     if gate:
         output = output * mx.sigmoid(gate[0])
-    return layer.o_proj(output)
+    return layer.o_proj(output) if output_projection is None else output_projection(layer.o_proj, output)
