@@ -63,7 +63,9 @@ class Engine:
                  enable_thinking=False, fill=True, reasoning_effort=None, two_stage_head=False, draft=False,
                  prompt_mode="pool", prompt_cache_gb=PROMPT_CACHE_GB, cache_split="plan", draft_packed_codebooks=None,
                  draft_request_consensus=False, retired_slot_reads=False, metal_greedy_head=False,
-                 partitioned_head=None):
+                 partitioned_head=None, sampled_draft_reentry=False):
+        if sampled_draft_reentry and not draft:
+            raise ValueError("sampled draft reentry requires draft decoding")
         if draft_request_consensus and draft_packed_codebooks is None:
             raise ValueError("request-local draft reuse requires packed DFlash2 codebooks")
         if metal_greedy_head and partitioned_head is not None:
@@ -142,6 +144,10 @@ class Engine:
             except BaseException:
                 self.off.close()
                 raise
+        if sampled_draft_reentry:
+            from adapters.draft_fallback_reentry import use_recent_acceptance_reentry
+
+            use_recent_acceptance_reentry(self.gen)
         if retired_slot_reads and self.disk_embedding:
             from adapters.verify_retired_slots import use_retired_slot_reads
 

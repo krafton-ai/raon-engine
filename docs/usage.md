@@ -68,6 +68,7 @@ curl http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/jso
 | `--expert-cache-gb` | 8 | expert cache: 4, 5, 6, 7, 8, 9 or 10 GiB ([Expert cache guide](expert-cache.md)) |
 | `--two-stage-head` | off | output head in two stages ([Faster decoding](#faster-decoding)) |
 | `--draft` | off | speculative decoding with the DFlash2 draft ([Faster decoding](#faster-decoding)) |
+| `--sampled-draft-reentry` | off | resume DFlash2 sooner after partial acceptance during sampling. Requires `--draft` |
 | `--draft-packed-codebooks` | unset | directory of lossless DFlash2 codebooks |
 | `--reasoning-effort` | model default (`high`) | `none`, `low`, `medium`, `high`, `xhigh`, `max` |
 | `--thinking` | off | let the model think first |
@@ -122,6 +123,10 @@ Set `--decode-concurrency 1` for sequential decoding. The server also accepts `-
 - Sampled draft verification can use compact Metal kernels for `top_k` values from 1 to 64.
   For example, pass `--draft --two-stage-head --temperature 0.6 --top-k 20 --top-p 0.95`.
 - Both help most on structured or repetitive answers (code, JSON, tables, lists).
+- `--sampled-draft-reentry` shortens a sampled fallback chunk when recent DFlash2 proposals were accepted.
+  This can change token sequences for a fixed seed. The expert cache stays warm across requests, so a changed
+  sampled response can also affect the output of a later request. In the Python API, pass
+  `sampled_draft_reentry=True` to `Engine` with `draft=True`.
 
 ### Compressed DFlash2 codebooks
 
