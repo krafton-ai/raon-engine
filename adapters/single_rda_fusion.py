@@ -120,21 +120,17 @@ def product(g, module, x, state_cache):
     )
 
 
-def use_fused_single_rda(generator, package):
+def single_rda_forward(package, enabled):
     required = (
         "_rda_fold_decode", "_rda_fold_source", "_RDA_OUT_SRC", "_QMV_HEADER", "_QMV16_HEADER",
         "_MLX_ACT_HEADER", "_merged_decode", "_RDA_PARTS", "_exact_try", "cached_array", "GlobalScaledLinear",
     )
     if any(name not in package for name in required):
-        return
-    stream = generator._stream
+        return None
 
-    @wraps(stream)
-    def stream_with_fused_rda(*args, **kwargs):
-        original = package["_rda_fold_decode"]
-
+    def bind(original):
         def folded(module, x, cache):
-            if not eligible(package, module, x, cache):
+            if not enabled(module) or not eligible(package, module, x, cache):
                 return original(module, x, cache)
             return package["_exact_try"](
                 "single_rda_prep_and_state",
@@ -142,7 +138,21 @@ def use_fused_single_rda(generator, package):
                 lambda: original(module, x, cache),
             )
 
-        package["_rda_fold_decode"] = folded
+        return folded
+
+    return bind
+
+
+def use_fused_single_rda(generator, package):
+    bind = single_rda_forward(package, lambda _: True)
+    if bind is None:
+        return
+    stream = generator._stream
+
+    @wraps(stream)
+    def stream_with_fused_rda(*args, **kwargs):
+        original = package["_rda_fold_decode"]
+        package["_rda_fold_decode"] = bind(original)
         try:
             yield from stream(*args, **kwargs)
         finally:

@@ -22,6 +22,12 @@ CACHE_GB = tuple(sorted(adapter.TURBO_CACHE_PLANS))  # expert cache sizes in GiB
 eval_cache_per_layer = adapter.eval_cache_per_layer
 PREFILL_CHUNK = 8192
 PROMPT_CACHE_GB = 0.25  # with --draft: freed MLX buffers kept while a prompt is processed (the package's own cap is 4)
+MAX_TOP_K = 64
+
+
+def validate_top_k(top_k):
+    if type(top_k) is not int or not 0 <= top_k <= MAX_TOP_K:
+        raise ValueError(f"top_k must be an integer between 0 and {MAX_TOP_K}")
 
 
 def model_dir(name, revision):
@@ -55,7 +61,25 @@ def prefill_rows(model, rows, cache, chunk):
 class Engine:
     def __init__(self, model=REPO, revision=REVISION, expert_cache_gb=8, prefill_chunk=PREFILL_CHUNK,
                  enable_thinking=False, fill=True, reasoning_effort=None, two_stage_head=False, draft=False,
-                 prompt_mode="pool", prompt_cache_gb=PROMPT_CACHE_GB, cache_split="plan"):
+                 prompt_mode="pool", prompt_cache_gb=PROMPT_CACHE_GB, cache_split="plan", draft_packed_codebooks=None,
+                 draft_request_consensus=False, retired_slot_reads=False, metal_greedy_head=False,
+                 partitioned_head=None):
+        if draft_request_consensus and draft_packed_codebooks is None:
+            raise ValueError("request-local draft reuse requires packed DFlash2 codebooks")
+        if metal_greedy_head and partitioned_head is not None:
+            raise ValueError("Select one Metal output head")
+        if (metal_greedy_head or partitioned_head is not None) and not draft:
+            raise ValueError("The Metal greedy head requires draft decoding")
+        if retired_slot_reads and not draft:
+            raise ValueError("early expert reads require draft decoding")
+        if ((draft_request_consensus or retired_slot_reads)
+                and (mx.__version__ != "0.32.4" or mx.default_device() != mx.gpu)):
+            raise ValueError("request-local draft reuse and early expert reads require MLX 0.32.4 with the Metal GPU")
+        if draft_packed_codebooks is not None:
+            if not draft:
+                raise ValueError("packed DFlash2 codebooks require draft decoding")
+            if mx.default_device() != mx.gpu:
+                raise ValueError("packed DFlash2 codebooks require the Metal GPU")
         if expert_cache_gb not in CACHE_GB:
             raise ValueError(f"expert cache size must be one of {', '.join(map(str, CACHE_GB))} GiB, got {expert_cache_gb}")
         if reasoning_effort is not None and reasoning_effort not in EFFORTS:
@@ -64,19 +88,64 @@ class Engine:
         self.enable_thinking = enable_thinking
         self.default_effort = self.effort = reasoning_effort  # None: the model's default effort (high)
         self.pkg = model_dir(model, revision)
+        projection = None
+        if metal_greedy_head:
+            from adapters.verify_greedy_head import load_projection
+
+            projection = load_projection(self.pkg)
+        if partitioned_head is not None:
+            from adapters.verify_greedy_head import check_checkpoint
+
+            check_checkpoint(self.pkg)
         mx.set_cache_limit(256 * 2**20)
         t0 = time.perf_counter()
         self.model, self.tok = load(self.pkg, trust_remote_code=True, lazy=True)
         self.G = type(self.model).__init__.__globals__
         eval_cache_per_layer(self.model)
         self.disk_embedding = use_disk_embedding(self.model, self.pkg)  # 1.24 GiB less memory, same outputs
+        if (metal_greedy_head or partitioned_head is not None) and not self.disk_embedding:
+            raise ValueError("The Metal greedy head requires disk-backed embeddings")
         self.off = Offload(self.model, self.pkg, expert_cache_gb, fill=fill, prompt_mode=prompt_mode,
-                           cache_split=cache_split)
+                           cache_split=cache_split, plain_decode=not draft and self.disk_embedding)
         self.two_stage_head, self.gen = two_stage_head, None
         if two_stage_head:  # output head: a 2-bit first stage picks candidates, the exact head scores them
             adapter.enable_two_stage_head(self.G, self.model, self.pkg)
+            if not draft:
+                from adapters.two_stage_head_selection import use_bf16_two_stage_selection
+
+                use_bf16_two_stage_selection(self.G, self.model, legacy_only=True)
         if draft:  # speculative decoding with the model's draft; a small prompt_cache_gb keeps the process smaller
-            self.gen = adapter.draft_generator(self.G, self.model, self.pkg, offload=True, prompt_cache_gb=prompt_cache_gb, offloader=self.off)
+            try:
+                self.gen = adapter.draft_generator(
+                    self.G, self.model, self.pkg, offload=True, prompt_cache_gb=prompt_cache_gb,
+                    offloader=self.off, disk_embedding=self.disk_embedding, greedy_projection=projection,
+                    partitioned_head=partitioned_head,
+                )
+            except BaseException:
+                self.off.close()
+                raise
+        if draft_packed_codebooks is not None:
+            from adapters.draft_codebook_pages import load_packed_codebooks
+
+            try:
+                load_packed_codebooks(self.gen.draft, draft_packed_codebooks)
+                if self.disk_embedding and mx.__version__ == "0.32.4":
+                    from adapters.draft_context_overlap import use_greedy_context_overlap
+
+                    use_greedy_context_overlap(
+                        self.gen, prefill_package=self.G if draft_request_consensus or retired_slot_reads else None,
+                    )
+                if draft_request_consensus and self.disk_embedding:
+                    from adapters.draft_request_consensus import use_request_consensus
+
+                    use_request_consensus(self.gen)
+            except BaseException:
+                self.off.close()
+                raise
+        if retired_slot_reads and self.disk_embedding:
+            from adapters.verify_retired_slots import use_retired_slot_reads
+
+            use_retired_slot_reads(self.gen, self.off)
         self.eos = set(self.tok.eos_token_ids)
         self._check_effort(reasoning_effort)
         self.end_ids = self.encode(adapter.END_OF_TURN)
@@ -139,18 +208,19 @@ class Engine:
         finally:
             mx.clear_cache()
 
-    def _run(self, text, chat=True, max_tokens=1024, temperature=0.0, top_p=1.0, stop=None, on_text=None):
+    def _run(self, text, chat=True, max_tokens=1024, temperature=0.0, top_p=1.0, stop=None, on_text=None, *, top_k=0):
         """Generate after `text`. If `text` starts with the text already in the KV cache, only the rest is prefilled;
         otherwise the cache is rebuilt. on_text(str) receives decoded pieces as they come. `stop`: list of strings
         that end the answer (not included). Returns dict(text, finish_reason, token counts, timings, offload stats)."""
         if not isinstance(max_tokens, int) or max_tokens < 1:
             raise ValueError(f"max_tokens must be an integer >= 1, got {max_tokens!r}")
+        validate_top_k(top_k)
         if not text:
             raise ValueError("empty input")
         stop = [x for x in (stop or []) if x]
         mx.reset_peak_memory()
         if self.gen is not None:
-            return self._run_draft(text, max_tokens, temperature, top_p, stop, on_text)
+            return self._run_draft(text, max_tokens, temperature, top_p, stop, on_text, top_k=top_k)
         if not (self.cache_text and text.startswith(self.cache_text)):
             self.reset()
         new = self.encode(text[len(self.cache_text):])
@@ -163,7 +233,8 @@ class Engine:
             if len(new) > 1:
                 prefill(self.model, new[:-1], self.cache, self.prefill_chunk)
             t_pre = time.perf_counter() - t
-            return self._decode(text, chat, new, n_reused, t_pre, max_tokens, temperature, top_p, stop, on_text)
+            return self._decode(text, chat, new, n_reused, t_pre, max_tokens, temperature, top_p, stop, on_text,
+                                top_k=top_k)
         except BaseException:  # e.g. the client went away: the cache state is unknown
             self.reset()
             raise
@@ -234,9 +305,11 @@ class Engine:
         for row, result in finished:
             on_done(row, result)
 
-    def _tokens(self, first, max_tokens, temperature, top_p):
+    def _tokens(self, first, max_tokens, temperature, top_p, *, top_k=0):
         """The decode loop on the conversation's KV cache: yields token ids, starting by feeding `first`."""
-        sampler = None if temperature <= 0 else make_sampler(temp=temperature, top_p=top_p if top_p < 1 else 0.0)
+        sampler = None if temperature <= 0 else make_sampler(
+            temp=temperature, top_p=top_p if top_p < 1 else 0.0, top_k=top_k,
+        )
         y = first
         for _ in range(max_tokens):
             lg = self.model(mx.array([[y]]), cache=self.cache)[0, -1]
@@ -245,6 +318,8 @@ class Engine:
             else:
                 lp = lg.astype(mx.float32)
                 y = int(sampler((lp - mx.logsumexp(lp, axis=-1, keepdims=True))[None]).item())
+            if self.off.plain_decode:
+                self.off.complete_plain_token()
             yield y
 
     def _collect(self, tokens, stop, on_text):
@@ -276,14 +351,14 @@ class Engine:
             on_text(answer[len(shown):])
         return out, finish, cut, full, answer
 
-    def _decode(self, text, chat, new, n_reused, t_pre, max_tokens, temperature, top_p, stop, on_text):
+    def _decode(self, text, chat, new, n_reused, t_pre, max_tokens, temperature, top_p, stop, on_text, *, top_k=0):
         self.off.reset_stats()
-        head = (adapter.head_request(self.G, self.model, adapter.sampling(self.G, temperature, top_p))
+        head = (adapter.head_request(self.G, self.model, adapter.sampling(self.G, temperature, top_p, top_k=top_k))
                 if self.two_stage_head else nullcontext())
         t = time.perf_counter()
         with head:
-            out, finish, cut, full, answer = self._collect(self._tokens(new[-1], max_tokens, temperature, top_p),
-                                                           stop, on_text)
+            tokens = self._tokens(new[-1], max_tokens, temperature, top_p, top_k=top_k)
+            out, finish, cut, full, answer = self._collect(tokens, stop, on_text)
         dt = time.perf_counter() - t
         # A chosen token is fed on the next step, so the last one is not in the cache yet unless the answer ended with
         # the end-of-sequence token. A chat turn is closed as the template renders an earlier answer.
@@ -302,13 +377,13 @@ class Engine:
                     skipped_per_token=round(st["dropped"] / max(len(out), 1), 1),
                     peak_gb=round(mx.get_peak_memory() / 1e9, 2))
 
-    def _run_draft(self, text, max_tokens, temperature, top_p, stop, on_text):
+    def _run_draft(self, text, max_tokens, temperature, top_p, stop, on_text, *, top_k=0):
         """Speculative decoding with the DFlash2 draft. The generator keeps its own KV cache, so every request
         processes its whole prompt (no reuse of the previous turn)."""
         ids = self.encode(text)
         self.reset()
         self.off.reset_stats()
-        sampling = adapter.sampling(self.G, temperature, top_p)
+        sampling = adapter.sampling(self.G, temperature, top_p, top_k=top_k)
         t0 = time.perf_counter()
         first = []
 

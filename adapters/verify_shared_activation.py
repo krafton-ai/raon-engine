@@ -105,23 +105,20 @@ def _shared_down(kernel, module, hidden, rows):
     return result
 
 
-def use_shared_projection_epilogue(generator, package):
+def shared_projection_forward(package, enabled, min_rows, max_rows):
     """Keep scale rounding, gate/up projection, and SiTU in the same Metal dispatch."""
     required = ("MLP", "SiTU", "_merged_decode", "_MLX_QMV_SRC", "_MR_SRC", "_verify_kernel_try", "GlobalScaledLinear")
     if not all(name in package for name in required):
-        return
-    layer, verify = package["MLP"], generator._verify
+        return None
     header = "#define METAL_FUNC inline\n" + package["_MLX_QMV_SRC"] + package["_MR_SRC"]
     kernel = _shared_projection_kernel(header)
     down_kernel = _shared_down_kernel(header)
 
-    @wraps(verify)
-    def with_epilogue(*args, **kwargs):
-        original = layer.__call__
-
+    def bind(original):
         def forward(module, x):
             rows, activation = x.size // x.shape[-1], module.activation
-            if (not 2 <= rows <= 8 or module.training or x.dtype != mx.bfloat16 or x.shape[-1] != 2560
+            if (not enabled(module) or not min_rows <= rows <= max_rows or module.training
+                    or x.dtype != mx.bfloat16 or x.shape[-1] != 2560
                     or not isinstance(activation, package["SiTU"]) or activation.linear_beta is None
                     or "weight" not in module.gate_proj or module.gate_proj["weight"].shape != (1088, 320)):
                 return original(module, x)
@@ -152,7 +149,21 @@ def use_shared_projection_epilogue(generator, package):
                 "shared_projection_epilogue", (rows, x.dtype), product, lambda: original(module, x),
             )
 
-        layer.__call__ = forward
+        return forward
+
+    return bind
+
+
+def use_shared_projection_epilogue(generator, package):
+    bind = shared_projection_forward(package, lambda _: True, 2, 24)
+    if bind is None:
+        return
+    layer, verify = package["MLP"], generator._verify
+
+    @wraps(verify)
+    def with_epilogue(*args, **kwargs):
+        original = layer.__call__
+        layer.__call__ = bind(original)
         try:
             return verify(*args, **kwargs)
         finally:

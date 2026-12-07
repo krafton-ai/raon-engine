@@ -10,6 +10,11 @@ import numpy as np
 
 from adapters import model as adapter
 
+try:
+    import _expert_readloop
+except ImportError:
+    _expert_readloop = None
+
 KEYS = adapter.SLOT_KEYS  # the arrays of one expert slot
 F_NOCACHE = 48  # macOS fcntl: reads bypass the page cache
 ALIGN = 16384
@@ -73,15 +78,32 @@ class PackageStore:
         self.pool = ThreadPoolExecutor(threads)
         self.tls = threading.local()
         self.n_read = 0
+        self._native_plans = {}
+        if _expert_readloop is not None:
+            for layer, pieces in self.pieces.items():
+                plan = _expert_readloop.plan([
+                    (fd, offset, self.size[fd], size, view, dest)
+                    for fd, offset, size, view, dest in pieces
+                ])
+                needed = max(
+                    min(-(-(offset + (expert + 1) * size) // ALIGN) * ALIGN, self.size[fd])
+                    - (offset + expert * size) // ALIGN * ALIGN
+                    for fd, offset, size, _, _ in pieces for expert in range(self.n_experts)
+                )
+                self._native_plans[layer] = plan, needed
+
+    def _staging(self, needed):
+        buf = getattr(self.tls, "buf", None)
+        if buf is None or len(buf) < needed:
+            raw = np.empty(needed + 2 * ALIGN, np.uint8)
+            o = (-raw.ctypes.data) % ALIGN
+            buf = self.tls.buf = raw[o:o + needed + ALIGN]
+        return buf
 
     def _read_piece(self, fd, off, mv):
         a = off - off % ALIGN
         b = min(-(-(off + len(mv)) // ALIGN) * ALIGN, self.size[fd])
-        buf = getattr(self.tls, "buf", None)
-        if buf is None or len(buf) < b - a:
-            raw = np.empty(b - a + 2 * ALIGN, np.uint8)
-            o = (-raw.ctypes.data) % ALIGN
-            buf = self.tls.buf = raw[o:o + b - a + ALIGN]
+        buf = self._staging(b - a)
         got = os.preadv(fd, [memoryview(buf[:b - a])], a)
         if got != b - a:
             raise OSError(f"short read at {a}: {got} of {b - a} bytes")
@@ -100,6 +122,10 @@ class PackageStore:
 
     def read_expert(self, layer, e, views):
         """Read one expert into its 4 byte views now (in the calling thread): its six pieces in turn."""
+        if self._native_plans:
+            plan, needed = self._native_plans[layer]
+            _expert_readloop.read_expert(plan, e, views, self._staging(needed))
+            return
         for fd, off0, nb, v, at in self.pieces[layer]:
             self._read_piece(fd, off0 + e * nb, views[v][at:at + nb])
 

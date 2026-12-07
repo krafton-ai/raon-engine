@@ -92,7 +92,7 @@ def _forward(package, kernel, module, x, cache, fold_scale, merged, *,
     package["_bound_cache_graph"](cache, ("lengths", "left_padding"))
     out = gated.reshape(1, length, width)
     projection = module.o_proj
-    if (fold_output_scale and fold_scale and length <= 8 and width == 5120
+    if (fold_output_scale and fold_scale and length <= 24 and width == 5120
             and isinstance(projection, package["GlobalScaledLinear"])
             and projection["weight"].shape == (2560, 640)
             and projection["weight"].dtype == mx.uint32 and projection["scales"].dtype == mx.uint8):

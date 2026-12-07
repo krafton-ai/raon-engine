@@ -12,6 +12,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from engine import CACHE_GB, EFFORTS, PREFILL_CHUNK, PROMPT_CACHE_GB, REPO, REVISION, Engine
+from engine import validate_top_k
 from offload import CACHE_SPLITS, PROMPT_MODES
 
 
@@ -53,6 +54,17 @@ def add_engine_args(ap):
                          "prompts, more memory; the model package's own cap is 4)")
     ap.add_argument("--draft", action="store_true",
                     help="speculative decoding with the model's DFlash2 draft (each request processes its whole prompt)")
+    ap.add_argument("--draft-packed-codebooks", metavar="DIRECTORY",
+                    help="use lossless compressed DFlash2 weights with --draft")
+    ap.add_argument("--draft-request-consensus", action="store_true",
+                    help="reuse verified request-local continuations in long greedy decoding with packed codebooks")
+    ap.add_argument("--early-expert-reads", action="store_true", dest="retired_slot_reads",
+                    help="submit SSD expert reads earlier in long greedy draft decoding")
+    output_head = ap.add_mutually_exclusive_group()
+    output_head.add_argument("--metal-greedy-head", action="store_true",
+                    help="reduce long greedy DFlash2 verification to token IDs (native build required)")
+    output_head.add_argument("--partitioned-head", metavar="FILE",
+                             help="use a losslessly repacked MXFP8 output head with --draft")
     ap.add_argument("--reasoning-effort", default=None, choices=EFFORTS,
                     help="none (thinking off), low, medium, high, xhigh or max; default: the model's (high)")
 
@@ -61,7 +73,9 @@ def engine_from(a):
     return Engine(model=a.model, revision=a.revision, expert_cache_gb=a.expert_cache_gb,
                   prefill_chunk=a.prefill_chunk, enable_thinking=a.thinking,
                   reasoning_effort=a.reasoning_effort, two_stage_head=a.two_stage_head, draft=a.draft, prompt_cache_gb=a.prompt_cache_gb,
-                  prompt_mode=a.prompt_mode, cache_split=a.cache_split)
+                  prompt_mode=a.prompt_mode, cache_split=a.cache_split, draft_packed_codebooks=a.draft_packed_codebooks,
+                  draft_request_consensus=a.draft_request_consensus, retired_slot_reads=a.retired_slot_reads,
+                  metal_greedy_head=a.metal_greedy_head, partitioned_head=a.partitioned_head)
 
 
 def show(r):
@@ -80,14 +94,19 @@ def main():
     ap.add_argument("--max-tokens", type=positive_int, default=1024)
     ap.add_argument("--temperature", type=float, default=0.0)
     ap.add_argument("--top-p", type=float, default=1.0)
+    ap.add_argument("--top-k", type=int, default=0, help="limit sampling to the top k tokens (0 disables the limit)")
     a = ap.parse_args()
+    try:
+        validate_top_k(a.top_k)
+    except ValueError as e:
+        ap.error(str(e))
     try:
         eng = engine_from(a)
     except (ValueError, RuntimeError, FileNotFoundError) as e:
         sys.exit(f"error: {e}")
     out = lambda s: print(s, end="", flush=True)
     base = [{"role": "system", "content": a.system}] if a.system else []
-    gen = dict(max_tokens=a.max_tokens, temperature=a.temperature, top_p=a.top_p, on_text=out)
+    gen = dict(max_tokens=a.max_tokens, temperature=a.temperature, top_p=a.top_p, top_k=a.top_k, on_text=out)
     if a.prompt is not None:
         show(eng.chat(base + [{"role": "user", "content": a.prompt}], **gen))
         return

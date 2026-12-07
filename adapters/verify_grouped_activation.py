@@ -3,6 +3,7 @@ from functools import lru_cache
 
 import mlx.core as mx
 
+from adapters.verify_expert_reduce import slot_pair_bits
 
 
 @mx.compile
@@ -65,11 +66,7 @@ inline void activate_tile(
 
 _SOURCE = r"""
 const uint first = threadgroup_position_in_grid.z;
-const uint expert = ids[first];
-uint start = first;
-while (start > 0 && ids[start - 1] == expert) --start;
-if ((first - start) & 1) return;
-const bool paired = first + 1 < Pairs && ids[first + 1] == expert;
+EXPERT_GROUP
 const uint col = threadgroup_position_in_grid.x * 2;
 const uint lane = thread_index_in_simdgroup;
 const uint group = simdgroup_index_in_threadgroup;
@@ -147,11 +144,51 @@ if (paired) {
                                      output, row_ids, results, first, col, expert, lane, group);""",
 )
 
+_EXPERT_GROUP = r"""
+const uint expert = ids[first];
+uint start = first;
+while (start > 0 && ids[start - 1] == expert) --start;
+if ((first - start) & 1) return;
+const bool paired = first + 1 < Pairs && ids[first + 1] == expert;
+"""
+
+_PACKED_EXPERT_GROUP = r"""
+const uint entry = ids[first];
+const uint width = (entry >> PairBits) & 3u;
+if (width == 0u) return;
+const uint expert = entry >> (PairBits + 5u);
+const bool paired = width == 2u;
+"""
+
+_PACKED_SPLIT_SOURCE = (
+    _SPLIT_SOURCE.replace("EXPERT_GROUP", _PACKED_EXPERT_GROUP)
+    .replace("split_projections<Inputs, Outputs>", "split_projections<Inputs, Outputs, PairBits>")
+    .replace("output, row_ids, results,", "output, ids, results,")
+    .replace("IndexedInput ? row_ids[first] : first", "(ids[first] & ((1u << PairBits) - 1u)) / 6u")
+)
+
+_PACKED_SPLIT_HEADER = (
+    _SPLIT_HEADER.replace("template<uint Inputs, uint Outputs>", "template<uint Inputs, uint Outputs, uint PairBits>")
+    .replace("row_ids[first] * Inputs", "((row_ids[first] & ((1u << PairBits) - 1u)) / 6u) * Inputs")
+    .replace("row_ids[first + 1] * Inputs", "((row_ids[first + 1] & ((1u << PairBits) - 1u)) / 6u) * Inputs")
+)
+
+
+@lru_cache(maxsize=2)
+def _packed_kernel(header):
+    return mx.fast.metal_kernel(
+        name="raon_packed_gate_up", source=_PACKED_SPLIT_SOURCE,
+        header="#define METAL_FUNC inline\n" + header + _HEADER + _PACKED_SPLIT_HEADER,
+        input_names=["input", "packed", "scales", "global_scale", "ids", "gate_table", "up_table"],
+        output_names=["output"],
+    )
+
+
 @lru_cache(maxsize=2)
 def _kernel(header, split):
     return mx.fast.metal_kernel(
         name="raon_grouped_situ_split" if split else "raon_grouped_gate_up_situ_table",
-        source=_SPLIT_SOURCE if split else _SOURCE,
+        source=(_SPLIT_SOURCE if split else _SOURCE).replace("EXPERT_GROUP", _EXPERT_GROUP),
         header="#define METAL_FUNC inline\n" + header + _HEADER + (_SPLIT_HEADER if split else ""),
         input_names=["input", "packed", "scales", "global_scale", "ids", "gate_table", "up_table", "row_ids"],
         output_names=["output"],
@@ -164,16 +201,16 @@ def _eligible(module, x, indices, sorted_indices, cache, verifying, *, indexed_i
             and weight.shape[1:] == (2176, 320) and module.mode == "nvfp4"
             and module.bits == 4 and module.group_size == 16 and module.global_scale is not None
             and "bias" not in module and module.get("biases") is None
-            and x.dtype == mx.bfloat16 and x.shape[-1] == 2560 and 1 <= indices.size <= 48
+            and x.dtype == mx.bfloat16 and x.shape[-1] == 2560 and 1 <= indices.size <= 144
             and (indexed_input or x.size // 2560 in (1, indices.size)) and (verifying or indices.size == 6)
             and (not sorted_indices or indices.size < 4 * weight.shape[0]))
 
 
-def grouped_activation(package, switch, x, indices, *, row_ids=None, split_projection=False):
+def grouped_activation(package, switch, x, indices, *, row_ids=None, split_projection=False, packed_plan=False):
     if not all(name in package for name in ("SiTU", "_exact_enabled", "_MLX_QMV_SRC", "_verify_kernel_try")):
         return None
     cache, activation, gate = getattr(switch, "_off", None), switch.activation, switch.gate_up
-    indexed = row_ids is not None
+    indexed = packed_plan or row_ids is not None
     split = indexed and split_projection
     expected_rows = indices.size // 6 if indexed else indices.size
     if (cache is None or x.size // 2560 != expected_rows or not isinstance(activation, package["SiTU"])
@@ -182,6 +219,16 @@ def grouped_activation(package, switch, x, indices, *, row_ids=None, split_proje
         return None
     w = gate["weight"]
     experts, outputs = w.shape[0], w.shape[1] // 2
+
+    if packed_plan:
+        return _packed_kernel(package["_MLX_QMV_SRC"])(
+            inputs=[x, w, gate["scales"], gate.global_scale, indices,
+                    *_tables(activation.beta, activation.linear_beta)],
+            template=[("Inputs", 2560), ("Outputs", outputs), ("Experts", experts),
+                      ("PairBits", slot_pair_bits(indices.size))],
+            grid=(32 * outputs, 1, indices.size), threadgroup=(64, 1, 1),
+            output_shapes=[(indices.size, outputs)], output_dtypes=[x.dtype],
+        )[0]
 
     def product():
         return _kernel(package["_MLX_QMV_SRC"], split)(
@@ -200,3 +247,49 @@ def grouped_activation(package, switch, x, indices, *, row_ids=None, split_proje
         )
     return package["_verify_kernel_try"]("grouped_gate_up_situ", (experts, indices.size, indexed),
                                          product, lambda: None)
+
+
+_SINGLE_SOURCE = r"""
+const uint pair = threadgroup_position_in_grid.z;
+const uint expert = ids[pair];
+const uint col = threadgroup_position_in_grid.x * 2 + simdgroup_index_in_threadgroup;
+const uint lane = thread_index_in_simdgroup;
+if (expert + 1 == Experts) {
+    if (lane == 0) output[pair * Outputs + col] = bfloat16_t(0);
+    return;
+}
+activate_tile<Inputs, Outputs, 1>(input, packed, scales, global_scale, gate_table, up_table,
+                                  output, pair, 0, col, lane, expert);
+"""
+
+
+@lru_cache(maxsize=1)
+def _single_token_kernel(header):
+    return mx.fast.metal_kernel(
+        name="raon_routed_single_token_gate_up_situ", source=_SINGLE_SOURCE,
+        header="#define METAL_FUNC inline\n" + header + _HEADER,
+        input_names=["input", "packed", "scales", "global_scale", "ids", "gate_table", "up_table"],
+        output_names=["output"],
+    )
+
+
+def single_token_activation(package, switch, x, indices):
+    if not all(name in package for name in ("SiTU", "_exact_enabled", "_MLX_QMV_SRC", "_verify_kernel_try")):
+        return None
+    cache, activation, gate = getattr(switch, "_off", None), switch.activation, switch.gate_up
+    if (cache is None or indices.size != 6 or x.size != 2560 or not isinstance(activation, package["SiTU"])
+            or activation.linear_beta is None or not package["_exact_enabled"]()
+            or not _eligible(gate, x, indices, False, cache, False)):
+        return None
+    w = gate["weight"]
+    experts, outputs = w.shape[0], w.shape[1] // 2
+
+    def product():
+        return _single_token_kernel(package["_MLX_QMV_SRC"])(
+            inputs=[x, w, gate["scales"], gate.global_scale, indices, *_tables(activation.beta, activation.linear_beta)],
+            template=[("Inputs", 2560), ("Outputs", outputs), ("Experts", experts)],
+            grid=(32 * outputs, 1, indices.size), threadgroup=(64, 1, 1),
+            output_shapes=[(*indices.shape, 1, outputs)], output_dtypes=[x.dtype],
+        )[0]
+
+    return package["_verify_kernel_try"]("routed_single_token_gate_up_situ", (experts, outputs), product, lambda: None)

@@ -91,42 +91,85 @@ _PACKED_SOURCE = _SOURCE.replace(
 )
 
 
-@lru_cache(maxsize=2)
-def _kernel(packed):
+_PACKED_WITH_DELTA = _PACKED_SOURCE.replace(
+    "        const float delta = (v[vo + row] - memory) * beta[t * ValueHeads + head];",
+    """        const float delta = (v[vo + row] - memory) * beta[t * ValueHeads + head];
+        if (lane == 0 && t + 1 < Steps) delta_out[vo + row] = delta;""",
+)
+
+
+@lru_cache(maxsize=3)
+def _kernel(packed, save_delta):
+    if save_delta:
+        name, source = "raon_verify_rda_packed_delta", _PACKED_WITH_DELTA
+    elif packed:
+        name, source = "raon_verify_rda_packed", _PACKED_SOURCE
+    else:
+        name, source = "raon_verify_rda_tiled", _SOURCE
+    outputs = ["y", "state_out", "delta_out"] if save_delta else ["y", "state_out"]
     return mx.fast.metal_kernel(
-        name="raon_verify_rda_packed" if packed else "raon_verify_rda_tiled", input_names=["q", "k", "v", "g", "beta", "state_in"],
-        output_names=["y", "state_out"], source=_PACKED_SOURCE if packed else _SOURCE,
+        name=name, input_names=["q", "k", "v", "g", "beta", "state_in"],
+        output_names=outputs, source=source,
     )
 
 
-def tiled_update(q, k, v, g, beta, state, tile=2, *, packed=False):
+def tiled_update(q, k, v, g, beta, state, tile=2, *, packed=False, save_delta=False):
     _, steps, key_heads, _ = k.shape
     value_heads, values = v.shape[2:]
-    return _kernel(packed)(
+    shapes = [v.shape, state.shape]
+    dtypes = [q.dtype, state.dtype]
+    if save_delta:
+        shapes.append((1, steps - 1, value_heads, values))
+        dtypes.append(mx.float32)
+    return _kernel(packed, save_delta)(
         inputs=[q, k, v, g, beta, state],
         template=[("Tile", tile), ("Steps", steps), ("KeyHeads", key_heads),
                   ("ValueHeads", value_heads), ("Values", values)],
         grid=(32, values // tile, value_heads), threadgroup=(32, 4, 1),
-        output_shapes=[v.shape, state.shape], output_dtypes=[q.dtype, state.dtype],
+        output_shapes=shapes, output_dtypes=dtypes,
     )
 
 
-def use_tiled_verify_rda(generator, package, *, packed=False):
-    """Batch verification only. Keep the original kernel for ordinary decode and rollback."""
+def use_tiled_verify_rda(generator, package, *, packed=False, reuse_delta=False):
+    """Batch RDA verification and optionally retain its rank updates for rollback."""
     verify = generator._verify
     original = package["gated_delta_kernel"]
 
-    name = "verify_rda_vector_current" if packed else "verify_rda_tiled"
+    save_delta = False
+    if reuse_delta and packed:
+        from adapters.verify_rda_replay import use_delta_replay
+        save_delta = use_delta_replay(generator, package)
+
+    if save_delta:
+        name = "verify_rda_packed_delta"
+    else:
+        name = "verify_rda_vector_current" if packed else "verify_rda_tiled"
 
     def update(q, k, v, g, beta, state, mask=None):
-        if (mask is not None or q.shape[0] != 1 or not 2 <= q.shape[1] <= 8 or q.shape[-1] != 128
+        if (mask is not None or q.shape[0] != 1 or not 2 <= q.shape[1] <= 24 or q.shape[-1] != 128
                 or v.shape[-1] % 8 or g.ndim != 4 or g.dtype != mx.float32
                 or any(x.dtype != mx.bfloat16 for x in (q, k, v, beta)) or state.dtype != mx.float32
-                or (packed and (q.shape[1] > 6 or q.shape[2:] != (40, 128) or v.shape != q.shape))
+                or (packed and (q.shape[2:] != (40, 128) or v.shape != q.shape
+                                or (q.shape[1] in (7, 8) and not save_delta)))
                 or not package["_exact_enabled"]()):
             return original(q, k, v, g, beta, state, mask)
-        package["_STATE"].replays.append((q, k, v, g, beta, state))
         signature = (q.shape[1], q.shape[2], v.shape[2], v.shape[-1])
+        if save_delta:
+            def fallback():
+                y, out = gated_delta_kernel(q, k, v, g, beta, state)
+                return y, out, None
+
+            y, out, delta = package["_verify_kernel_try"](
+                name, signature, lambda: tiled_update(q, k, v, g, beta, state, packed=True, save_delta=True),
+                fallback,
+            )
+            # Rollback never uses the last row of a verification.
+            # Earlier FP32 updates replace the raw BF16 query and value.
+            replay = (q, k, v, g, beta, state) if delta is None else (None, k, delta, g, None, state)
+            package["_STATE"].replays.append(replay)
+            return y, out
+
+        package["_STATE"].replays.append((q, k, v, g, beta, state))
         return package["_verify_kernel_try"](
             name, signature, lambda: tiled_update(q, k, v, g, beta, state, packed=packed),
             lambda: gated_delta_kernel(q, k, v, g, beta, state),

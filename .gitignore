@@ -2,3 +2,11 @@ __pycache__/
 venv/
 store/
 results/
+
+/_expert_readloop.so
+
+/adapters/_greedy_head*.so
+/native/greedy_head/*.o
+
+/adapters/_partitioned_head*.so
+/native/partitioned_head/*.o

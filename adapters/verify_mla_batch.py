@@ -3,6 +3,8 @@ from functools import lru_cache, wraps
 
 import mlx.core as mx
 
+from adapters.verify_mla_long import eligible as long_eligible, prepare as prepare_long, verify as verify_long
+
 
 @lru_cache(maxsize=4)
 def _kernel(source, header, for_scores):
@@ -84,7 +86,7 @@ def _baseline_attention(layer, core, relative, latent, position, cache, offset, 
     return mx.concatenate(outputs, axis=2)
 
 
-def use_batched_verify_mla(generator, package, *, fuse_rotary=False, fuse_value=False):
+def use_batched_verify_mla(generator, package, *, fuse_rotary=False, fuse_value=False, pair_long_rows=False):
     required = ("MLA", "KVCache", "_STATE", "_exact_enabled", "_EXACT", "_MMA_SRC", "_MMA_SRC_PIPE", "_MMA_HEADER",
                 "_mlx_gemm_plan", "_mlx_regular_bk", "_MMA_CONST", "_constant", "_project",
                 "_bound_cache_graph", "_decode_sdpa", "_verify_kernel_try")
@@ -94,6 +96,7 @@ def use_batched_verify_mla(generator, package, *, fuse_rotary=False, fuse_value=
         from adapters.mla_rotary_score import rotary_scores
     if fuse_value:
         from adapters.verify_mla_value import fused_value
+    long_kernels = prepare_long(package) if fuse_value else None
     cls, verify = package["MLA"], generator._verify
     select, regular_block = package["_mlx_gemm_plan"], package["_mlx_regular_bk"]
     project, bound_cache, decode = package["_project"], package["_bound_cache_graph"], package["_decode_sdpa"]
@@ -103,8 +106,10 @@ def use_batched_verify_mla(generator, package, *, fuse_rotary=False, fuse_value=
         original = cls.__call__
 
         def batched(layer, x, mask=None, cache=None, fold_scale=False):
+            if long_kernels is not None and long_eligible(package, layer, x, cache):
+                return verify_long(package, long_kernels, layer, x, cache, pair_rows=pair_long_rows)
             batch, rows, _ = x.shape
-            if (not package["_STATE"].verify or batch != 1 or not 2 <= rows <= 8 or x.dtype != mx.bfloat16
+            if (not package["_STATE"].verify or batch != 1 or not 2 <= rows <= 24 or x.dtype != mx.bfloat16
                     or type(cache) is not package["KVCache"] or not isinstance(cache.offset, int)
                     or layer.latent_dim != 512 or layer.extra != 64 or layer.num_heads % 8
                     or not package["_exact_enabled"]() or package["_EXACT"].get("mla_attention") is not True

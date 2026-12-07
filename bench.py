@@ -104,8 +104,9 @@ def one(a):
         off = None
     else:
         model, tok = load(a.pkg, trust_remote_code=True, lazy=True)
-        use_disk_embedding(model, a.pkg)  # as engine.py
-        off = Offload(model, a.pkg, gb, prompt_mode=prompt_mode, cache_split=cache_split)
+        disk_embedding = use_disk_embedding(model, a.pkg)
+        off = Offload(model, a.pkg, gb, prompt_mode=prompt_mode, cache_split=cache_split,
+                      plain_decode=not draft and disk_embedding)
     load_s = time.perf_counter() - t0
     adapter.eval_cache_per_layer(model)
     G = type(model).__init__.__globals__
@@ -143,6 +144,8 @@ def one(a):
                 for _ in range(it["max_new"]):
                     lg = model(mx.array([[y]]), cache=cache)[0, -1]
                     y = adapter.greedy(G, lg)
+                    if off and off.plain_decode:
+                        off.complete_plain_token()
                     toks.append(y)
                     if y in eos:
                         break

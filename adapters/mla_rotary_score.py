@@ -92,23 +92,19 @@ def rotary_scores(g, absorbed, latent, relative, position, scalar, plan):
 
 
 
-def use_single_rotary_mla(generator, package):
+def single_mla_forward(package, enabled):
     required = (
         "MLA", "KVCache", "_project", "_bound_cache_graph", "_decode_sdpa", "_exact_enabled",
         "_verify_kernel_try", "_mlx_gemm_plan", "_mlx_regular_bk", "_MMA_CONST", "_constant",
         "_MMA_HEADER", "_MMA_SRC_PIPE", "_mma_gemm", "_o_proj",
     )
     if any(name not in package for name in required):
-        return
-    cls, stream = package["MLA"], generator._stream
+        return None
     choose, block = package["_mlx_gemm_plan"], package["_mlx_regular_bk"]
 
-    @wraps(stream)
-    def stream_with_rotary(*args, **kwargs):
-        original = cls.__call__
-
+    def bind(original):
         def single(layer, x, mask=None, cache=None, fold_scale=False):
-            if (x.shape[:2] != (1, 1) or x.dtype != mx.bfloat16 or mask is not None
+            if (not enabled(layer) or x.shape[:2] != (1, 1) or x.dtype != mx.bfloat16 or mask is not None
                     or type(cache) is not package["KVCache"] or not isinstance(cache.offset, int)
                     or layer.latent_dim != 512 or layer.extra != 64 or layer.num_heads % 8
                     or not package["_exact_enabled"]()):
@@ -153,7 +149,21 @@ def use_single_rotary_mla(generator, package):
                 result = result * mx.sigmoid(gate[0])
             return package["_o_proj"](layer, result, fold_scale)
 
-        cls.__call__ = single
+        return single
+
+    return bind
+
+
+def use_single_rotary_mla(generator, package):
+    bind = single_mla_forward(package, lambda _: True)
+    if bind is None:
+        return
+    cls, stream = package["MLA"], generator._stream
+
+    @wraps(stream)
+    def stream_with_rotary(*args, **kwargs):
+        original = cls.__call__
+        cls.__call__ = bind(original)
         try:
             yield from stream(*args, **kwargs)
         finally:

@@ -43,7 +43,7 @@ print(r["text"], r["decode_tok_s"], r["peak_gb"])
 eng.close()
 ```
 
-`chat()` and `complete()` (raw text) also take `temperature`, `top_p`, `stop`, `on_text` (streamed text) and
+`chat()` and `complete()` (raw text) also take `temperature`, `top_p`, `top_k`, `stop`, `on_text` (streamed text) and
 `reasoning_effort`.
 
 ### OpenAI-compatible server
@@ -55,7 +55,7 @@ curl http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/jso
 ```
 
 - Endpoints: `/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/health`.
-- Request fields: `stream`, `max_tokens`, `temperature`, `top_p`, `stop`, `reasoning_effort`,
+- Request fields: `stream`, `max_tokens`, `temperature`, `top_p`, `top_k`, `stop`, `reasoning_effort`,
   `chat_template_kwargs.enable_thinking`.
 - One request at a time. A request that continues the previous conversation only processes the new messages.
 
@@ -66,9 +66,11 @@ curl http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/jso
 | `--expert-cache-gb` | 8 | expert cache: 4, 5, 6, 7, 8, 9 or 10 GiB ([Expert cache guide](expert-cache.md)) |
 | `--two-stage-head` | off | output head in two stages ([Faster decoding](#faster-decoding)) |
 | `--draft` | off | speculative decoding with the DFlash2 draft ([Faster decoding](#faster-decoding)) |
+| `--draft-packed-codebooks` | unset | directory of lossless DFlash2 codebooks |
 | `--reasoning-effort` | model default (`high`) | `none`, `low`, `medium`, `high`, `xhigh`, `max` |
 | `--thinking` | off | let the model think first |
 | `--max-tokens`, `--temperature`, `--top-p` | 1024, 0, 1 | generation (temperature 0 = greedy) |
+| `--top-k` | 0 | limit sampling to the top 1–64 tokens (0 uses the full vocabulary) |
 | `--prompt-mode` | pool | `scratch`: prompts through a buffer of all experts; faster prompts, about 0.9 GB more memory; same outputs |
 | `--prefill-chunk` | 8192 | long prompts are processed in chunks of this many tokens (0 = all at once) |
 | `--prompt-cache-gb` | 0.25 | with `--draft`: freed buffers MLX may keep while a prompt is processed (more = slightly faster long prompts, more memory) |
@@ -107,11 +109,79 @@ Set `--decode-concurrency 1` for sequential decoding. The server also accepts `-
 
 - `--two-stage-head`: a 2-bit copy of the output head, shipped with the model, picks the candidate tokens; the exact
   head scores only those. Same tokens as without it on the 32 benchmark prompts.
+  The BF16 selector retries with 512 threads when the device rejects the 1,024-thread launch.
 - `--draft`: the model's DFlash2 draft proposes several tokens and the model checks them in one pass. A checking pass
   uses the expert cache as it was at its start, so with the cache the output differs from plain decoding. Each request
   with `--draft` processes its whole prompt again. For the supported Raon-1 mini layout, draft verification batches
   the recurrent layers and uses the same disk-backed expert slots.
+- With MLX 0.32.4 and Metal enabled, the disk-backed draft path overlaps the initial DFlash2 context projection with
+  long-prompt processing. Metal kernels also batch expert projections during verification and combine routed
+  and shared expert gates during single-token decoding.
+- Sampled draft verification can use compact Metal kernels for `top_k` values from 1 to 64.
+  For example, pass `--draft --two-stage-head --temperature 0.6 --top-k 20 --top-p 0.95`.
 - Both help most on structured or repetitive answers (code, JSON, tables, lists).
+
+### Compressed DFlash2 codebooks
+
+Build the files once from the local Raon-1 mini MLX checkpoint. The output directory must be empty.
+
+```sh
+venv/bin/python tools/pack_draft_codebooks.py models/Raon-1-mini-mlx models/raon-dflash2-codebooks
+venv/bin/python generate.py --model models/Raon-1-mini-mlx --draft --draft-packed-codebooks models/raon-dflash2-codebooks
+```
+
+The same options work with `server.py`. The Metal lookup reconstructs the original BF16 values and saves about
+68 MiB in the two resident codebook tables. The expert cache allocation is independent of this option.
+With MLX 0.32.4 and disk-backed embeddings, greedy requests longer than the DFlash2 context window overlap
+context projection with verification and cap MLX's reusable decode buffers at 384 MiB for that request.
+Two additional options apply to the same long greedy requests with MLX 0.32.4, Metal, and disk-backed embeddings.
+`--draft-request-consensus` uses packed codebooks and can reuse a seven-token continuation when at least two
+occurrences in the current response agree. After a fully accepted eight-row verification, the lookup can match
+a two-token suffix. The target model still verifies the proposal. `--early-expert-reads` starts SSD reads after
+the GPU finishes using the current slots for a layer group. Both options are off by default and use the configured
+expert cache capacity.
+With packed codebooks and either option, eligible requests also cap reusable MLX prompt buffers at 62.5 MB.
+The engine restores the configured prompt buffer limit when the request ends.
+
+### Metal greedy output head
+
+`--metal-greedy-head` is an optional native Metal path for the pinned Raon-1 mini MLX checkpoint.
+It requires MLX 0.32.4, macOS 27 or later, an Xcode macOS 27 SDK, and disk-backed embeddings.
+Build it with the Python environment that runs Raon Engine and a nanobind source checkout with its
+`ext/robin_map` submodule initialized.
+
+```sh
+PYTHON="$VIRTUAL_ENV/bin/python" NANOBIND_SOURCE=/path/to/nanobind bash native/greedy_head/build.sh
+python generate.py --draft --metal-greedy-head --max-tokens 300
+```
+
+The same flag works in `server.py`. For greedy prompts longer than the DFlash2 window, the kernel checks
+six to eight rows together using the existing output weights. It returns token IDs when the score
+separation is sufficient under its rounding bound and uses the existing output projection otherwise.
+Sampling uses the regular path. The expert cache uses the configured capacity.
+
+### Partitioned MXFP8 output head
+
+`--partitioned-head FILE` supports the same checkpoint and hardware as
+`--metal-greedy-head` and also requires `--draft`. The commands below build the
+native extension and create the packed file from the local checkpoint.
+
+```sh
+PYTHON="$VIRTUAL_ENV/bin/python" NANOBIND_SOURCE=/path/to/nanobind bash native/partitioned_head/build.sh
+python tools/pack_partitioned_head.py /path/to/Raon-1-mini-mlx /path/to/output-head.safetensors
+python generate.py --draft --partitioned-head /path/to/output-head.safetensors --max-tokens 300
+```
+
+The flag also works in `server.py` and is mutually exclusive with `--metal-greedy-head`.
+The packed file takes about 655 MiB on disk. In memory it replaces the original
+output weights and adds about 1 MiB of lookup data. For long greedy requests,
+the GPU uses partial scores and a bound on the remaining score to skip the second projection for some tiles.
+If it cannot decide, the engine computes the full scores in the original
+accumulation order. On 10–24 verification rows, the engine scores directly
+from the packed layout. The 16- and 24-row kernels also reuse each input
+vector across several vocabulary scores. Sampling outside verification can
+use the existing two-stage candidate selection if enabled. Disk embeddings
+and the expert cache capacity are configured as before.
 
 ## Files
 

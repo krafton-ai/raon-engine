@@ -65,7 +65,7 @@ def _compile_draft_phases(draft, baseline):
 
     def hidden(embeds, position):
         width = embeds.shape[0]
-        if not 2 <= width <= 8 or width != draft.block or embeds.dtype != mx.bfloat16:
+        if not 2 <= width <= 24 or width != draft.block or embeds.dtype != mx.bfloat16:
             return baseline(embeds, position)
         if width not in warmed:
             # Initialize the package's exact convolution kernels before tracing.

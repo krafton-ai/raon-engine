@@ -5,7 +5,7 @@
        -d '{"messages":[{"role":"user","content":"Hello"}],"max_tokens":200}'
 
 Endpoints (OpenAI API, as llama.cpp server / mlx_lm.server / vLLM): GET /v1/models, GET /health,
-POST /v1/chat/completions and POST /v1/completions (stream true/false; max_tokens, temperature, top_p, stop).
+POST /v1/chat/completions and POST /v1/completions (stream true/false; max_tokens, temperature, top_p, top_k, stop).
 Clients send the whole conversation each time; when it continues the previous one (same earlier messages and the
 previous answer unchanged), only the new messages are prefilled (like llama.cpp's prompt cache). Requests are served
 one after another (batch 1) by one worker thread that owns the model (MLX GPU streams belong to the thread that
@@ -16,7 +16,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from engine import EFFORTS
+from engine import EFFORTS, validate_top_k
 from generate import add_engine_args, engine_from, positive_int
 
 MODEL_ID = "raon-1-mini"
@@ -194,8 +194,10 @@ def make_handler(worker, default_max_tokens):
                 max_tokens = req.get("max_tokens") or req.get("max_completion_tokens") or default_max_tokens
                 if not (isinstance(max_tokens, int) and max_tokens >= 1):
                     raise ValueError("max_tokens must be an integer >= 1")
+                top_k = req.get("top_k", 0)
+                validate_top_k(top_k)
                 gen = dict(max_tokens=max_tokens, temperature=float(req.get("temperature") or 0.0),
-                           top_p=float(req.get("top_p") or 1.0), stop=stop)
+                           top_p=float(req.get("top_p") or 1.0), top_k=top_k, stop=stop)
                 effort = req.get("reasoning_effort") or (req.get("chat_template_kwargs") or {}).get("reasoning_effort")
                 if effort is not None:
                     if effort not in EFFORTS:

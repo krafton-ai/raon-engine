@@ -47,11 +47,20 @@ def use_tiled_mxfp8_verify_head(package, model):
     weight, scales = head["weight"], head["scales"]
     header = "#define METAL_FUNC inline\n" + package["_MLX_QMV_SRC"] + package["_MR_SRC"]
     kernel = _tiled_mxfp8_head_kernel(header)
+    wide_projection = package.get("exact_qmm_rows")
 
     def output(owner, hidden):
         rows = hidden.size // hidden.shape[-1]
-        if (owner is not model or not package["_STATE"].verify or rows not in (5, 6)
+        if (owner is not model or not package["_STATE"].verify
                 or hidden.shape[-1] != 2560 or hidden.dtype != mx.bfloat16 or mx.default_device() != mx.gpu):
+            return previous(owner, hidden)
+        if 10 <= rows <= 24 and wide_projection is not None:
+            return package["_verify_kernel_try"](
+                "mxfp8_head_wide_tile", (rows, hidden.dtype),
+                lambda: wide_projection(hidden, weight, scales, 32, 8, 4, 4),
+                lambda: previous(owner, hidden),
+            )
+        if rows not in (5, 6):
             return previous(owner, hidden)
 
         def product():

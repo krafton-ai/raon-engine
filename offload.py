@@ -212,9 +212,14 @@ class Offload:
     defer_slot_write_fence = False
 
     def __init__(self, model, pkg, budget_gib, fill=True, threads=8, prompt_mode="pool", prefetch=POOL_PREFETCH,
-                 cache_split="plan"):
+                 cache_split="plan", *, plain_decode=False):
         G = type(model).__init__.__globals__
         self.G = G
+        self.plain_decode = (
+            plain_decode and getattr(mx, "__version__", None) == "0.32.4"
+            and mx.default_device() == mx.gpu
+            and G.get("_exact_enabled", lambda: False)()
+        )
         if prompt_mode not in PROMPT_MODES:
             raise ValueError(f"unknown prompt mode {prompt_mode!r}: {', '.join(PROMPT_MODES)}")
         if prompt_mode == "pool" and any(n not in G for n in POOL_PACKAGE_NAMES):
@@ -271,8 +276,17 @@ class Offload:
         self.stash_all = None  # turbo: this token's ids of all layers in one array (started at the last MoE layer)
         self._verify_slot_reads = None
         self._batch_decode = False
+        self._completed_routes = None
+        self.retired_slot_reads = None
+        self.enable_retired_slot_reads = False
+        self.plain_shared_gate = None
         self.copier = ThreadPoolExecutor(COPY_THREADS) if prompt_mode == "scratch" else None
         self._patch(G)
+        if self.plain_decode:
+            from adapters.plain_metal import install
+            if install(model, G):
+                from adapters.verify_combined_expert_gate import CombinedSingleExpertGate
+                self.plain_shared_gate = CombinedSingleExpertGate(G)
 
     def decode_batch(self, model, inputs, cache):
         """Run one decode step for equal-position requests sharing this expert cache."""
@@ -286,6 +300,8 @@ class Offload:
 
     def _patch(self, G):
         """Patch the package's MoE classes; each patched call finds its Offload through the layer's cache."""
+        from adapters.verify_expert_reduce import reduce_single_token
+
         MSG, MoE = adapter.patch_classes(G)
         if not hasattr(MSG, "_orig_sorted_down"):
             MSG._orig_sorted_down = MSG.sorted_down
@@ -298,7 +314,7 @@ class Offload:
                 return MSG._orig_sorted_down(sw, x, indices)
             return c.owner._prompt_layer(sw, c, x, indices)
 
-        def cached(moe, c, x, indices, weights):
+        def cached(moe, c, x, indices, weights, slots=None, *, with_shared=False):
             """Decode token (or draft verification rows): map the routed experts to cache slots, misses dropped."""
             sw, off = moe.switch_mlp, c.owner
             off.stash[c.layer] = indices
@@ -306,13 +322,22 @@ class Offload:
                 # all layers' ids of this token in one array, started now: the boundary reads it with one copy
                 off.stash_all = mx.concatenate([v.reshape(-1) for v in off.stash.values()])
                 mx.async_eval(off.stash_all)
-            ids, weights = _turbo_map(c.table_mx, indices, weights, c.dummy_mx)
+            if slots is None:
+                slots, weights = _turbo_map(c.table_mx, indices, weights, c.dummy_mx)
+            if off.plain_decode:
+                if with_shared and off.plain_shared_gate is not None:
+                    combined = off.plain_shared_gate.project(moe, x, slots, weights)
+                    if combined is not None:
+                        return combined
+                reduced = reduce_single_token(G, sw, x, slots, weights)
+                if reduced is not None:
+                    return (*reduced, moe.shared_experts(x)) if with_shared else reduced
             object.__setattr__(sw, "_bypass", True)
             try:
-                out = sw(x, ids)
+                out = sw(x, slots)
             finally:
                 object.__setattr__(sw, "_bypass", False)
-            return out, weights
+            return (out, weights, moe.shared_experts(x)) if with_shared else (out, weights)
 
         def route_bonus(g, xr):
             """The router on one row, with the cache bonus (_bias32) in place of the plain correction bias."""
@@ -334,16 +359,25 @@ class Offload:
             if c is None:
                 return MoE._orig_parts(moe, x, x32)
             if c.layer == c.owner.order[0]:
-                c.owner.boundary()  # before routing: the router reads the cache bonus set here
-            if x32.size // x32.shape[-1] > 1 and verifying():
+                c.owner.start_token(x, x32)
+            rows = x32.size // x32.shape[-1]
+            slots = None
+            if rows > 1 and verifying():
                 # draft verification rows: the model's multi-row router would not see the cache bonus
                 indices, weights = route_rows(moe.gate, x32)
             else:
-                indices, weights = moe.gate.route_f32(x32)
-            out, weights = cached(moe, c, x, indices, weights)
-            shared = moe.shared_experts(x)
+                routed = None
+                if rows == 1 and c.owner.plain_decode and G["_exact_enabled"]():
+                    gate = moe.gate
+                    routed = adapter.route_verify_cached(G, gate, x32, getattr(gate, "_bias32", None),
+                                                         c.table_mx, c.dummy_mx)
+                if routed is None:
+                    indices, weights = moe.gate.route_f32(x32)
+                else:
+                    indices, slots, weights = routed
+            out, weights, shared = cached(moe, c, x, indices, weights, slots, with_shared=True)
             # decode and draft verification: the GPU starts this layer while Python builds the next
-            if x32.size // x32.shape[-1] == 1 or c.owner._batch_decode or verifying():
+            if rows == 1 or c.owner._batch_decode or verifying():
                 mx.async_eval(out, weights, shared)
             return out, weights, shared
 
@@ -356,7 +390,7 @@ class Offload:
             if c is None or (rows != 1 and not c.owner._batch_decode and not verifying()):
                 return MoE._orig_forward(moe, x)  # prompts: exact experts through sorted_down
             if c.layer == c.owner.order[0]:
-                c.owner.boundary()
+                c.owner.start_token(x)
             indices, weights = route_bonus(moe.gate, x) if rows == 1 else route_rows(moe.gate, x)
             out, weights = cached(moe, c, x, indices, weights)
             mx.async_eval(out, weights)  # as in parts()
@@ -373,9 +407,30 @@ class Offload:
         """Record an output that depends on all readers of the current routes."""
         self._verify_slot_reads = self.stash_all, output
 
+    def complete_plain_token(self):
+        """Record that the sampled token has materialized its expert reads."""
+        self._completed_routes = self.stash_all
+
+    def start_token(self, *inputs):
+        completed = self._completed_routes is not None and self._completed_routes is self.stash_all
+        reads = self._verify_slot_reads
+        fallback = self.plain_decode and reads is not None and reads[0] is self.stash_all
+        if completed or fallback:
+            # The first MoE's inputs only use this token's dense layers and attention.
+            mx.async_eval(*inputs)
+        self.boundary()
+
     def collect_boundary_routes(self):
         """Collect completed routes and return the fence for writing cache slots."""
         completion, self._verify_slot_reads = self._verify_slot_reads, None
+        completed_routes, self._completed_routes = self._completed_routes, None
+        early = self.retired_slot_reads
+        if early is not None and early.scheduled:
+            assert not early.boundary and early.scheduled.keys() <= self.stash.keys()
+            early.boundary, early.scheduled = early.scheduled, {}
+            if len(early.boundary) == len(self.stash):
+                self.stash, self.stash_all = {}, None
+                return {}, None
         if not self.stash:
             return {}, None
 
@@ -388,7 +443,9 @@ class Offload:
                 mx.synchronize()
 
         before_slot_write = None
-        if self.defer_slot_write_fence:
+        if completed_routes is not None and completed_routes is route_bundle:
+            pass  # The sampled token already materialized the reads.
+        elif self.defer_slot_write_fence:
             fenced = False
 
             def before_slot_write():
@@ -408,12 +465,20 @@ class Offload:
                 offset += routes.size
         else:
             ids = {layer: np.array(routes).reshape(-1).tolist() for layer, routes in self.stash.items()}
+        if early is not None:
+            # A failed verification may have submitted only part of the round.
+            for layer in early.boundary:
+                ids.pop(layer, None)
         self.stash, self.stash_all = {}, None
         return ids, before_slot_write
 
     def update_layer_cache(self, layer, routes, before_slot_write):
         """Publish and refresh one layer immediately before its verification."""
         cache = self.caches[layer]
+        early = self.retired_slot_reads
+        if early is not None and early.consume(layer):
+            cache.refresh()
+            return
         cache.publish()
         if routes is not None:
             cache.account(routes, before_slot_write)
@@ -422,8 +487,10 @@ class Offload:
     def boundary(self):
         """Publish completed reads, account routes and refresh for the next token."""
         ids, before_slot_write = self.collect_boundary_routes()
-        for cache in self.caches.values():
-            cache.publish()
+        early = self.retired_slot_reads
+        for layer, cache in self.caches.items():
+            if early is None or not early.consume(layer):
+                cache.publish()
         for layer, routes in ids.items():
             self.caches[layer].account(routes, before_slot_write)
         for cache in self.caches.values():
@@ -637,6 +704,8 @@ class Offload:
 
     def close(self):
         """Wait for pending reads and close the model files (the model is unusable afterwards)."""
+        if self.retired_slot_reads is not None:
+            self.retired_slot_reads.close()
         self._drop_ahead()
         for c in self.caches.values():
             wait(c.futs)

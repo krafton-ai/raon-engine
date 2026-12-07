@@ -229,8 +229,8 @@ def greedy(G, logits):
     return int(G["_greedy_row"](logits).item())
 
 
-def sampling(G, temperature=0.0, top_p=1.0):
-    return G["SamplingParams"](temperature=temperature, top_p=top_p)
+def sampling(G, temperature=0.0, top_p=1.0, *, top_k=0):
+    return G["SamplingParams"](temperature=temperature, top_p=top_p, top_k=top_k)
 
 
 def head_request(G, model, sampling_params):
@@ -244,7 +244,8 @@ def enable_two_stage_head(G, model, pkg):
     package_fn(G, "enable_two_stage_head")(model, True, Path(pkg) / HEAD_STAGE1)
 
 
-def draft_generator(G, model, pkg, offload=True, prompt_cache_gb=None, offloader=None):
+def draft_generator(G, model, pkg, offload=True, prompt_cache_gb=None, offloader=None, *,
+                    disk_embedding=False, greedy_projection=None, partitioned_head=None):
     """Speculative decoding with the model's DFlash2 draft. prompt_cache_gb caps the freed buffers MLX keeps while a
     prompt is processed (the package allows 4 GB)."""
     from pathlib import Path
@@ -256,10 +257,14 @@ def draft_generator(G, model, pkg, offload=True, prompt_cache_gb=None, offloader
     gen.overlap = not offload
     if offloader is not None:
         from adapters.verify_compiled_recurrent import supports_compiled_verifier
-        if supports_compiled_verifier(gen, G, offloader):
+        compiled = supports_compiled_verifier(gen, G, offloader)
+        if (greedy_projection is not None or partitioned_head is not None) and not compiled:
+            raise ValueError("The Metal greedy head requires the compiled DFlash2 verifier")
+        if compiled:
             from adapters.draft_convolution import use_fused_draft_convolution
             from adapters.mla_rotary_score import use_single_rotary_mla
             from adapters.draft_prebuild import use_accepted_draft_prebuild
+            from adapters.draft_prefill import use_trimmed_draft_prefill
             from adapters.single_rda_fusion import use_fused_single_rda
             from adapters.two_stage_head_selection import use_bf16_two_stage_selection
             from adapters.verify_compiled_recurrent import RecurrentVerifier
@@ -272,14 +277,42 @@ def draft_generator(G, model, pkg, offload=True, prompt_cache_gb=None, offloader
             use_single_rotary_mla(gen, G)
             use_fused_single_rda(gen, G)
             use_fused_draft_convolution(gen.draft, G, compile_phases=True)
-            use_batched_verify_mla(gen, G, fuse_rotary=True, fuse_value=True)
+            metal = mx.default_device() == mx.gpu
+            use_batched_verify_mla(
+                gen, G, fuse_rotary=True, fuse_value=True,
+                pair_long_rows=metal and prompt_cache_gb is not None and prompt_cache_gb <= 0.625,
+            )
             use_fused_verify_rda_preparation(gen, G, fold_output_scale=True)
-            RecurrentVerifier(G, gen, offloader, expert_major_down=True).install(gen)
-            use_tiled_mxfp8_verify_head(G, model)
+            RecurrentVerifier(G, gen, offloader, expert_major_down=True).install(gen, max_rows=24 if metal else 8)
+            if partitioned_head is None:
+                use_tiled_mxfp8_verify_head(G, model)
+            else:
+                from adapters.verify_partitioned_head import install_partitioned_head
+
+                greedy_projection = install_partitioned_head(model, G, partitioned_head)
             use_shared_projection_epilogue(gen, G)
-            use_tiled_verify_rda(gen, G, packed=True)
+            use_tiled_verify_rda(gen, G, packed=True, reuse_delta=metal)
             use_bf16_two_stage_selection(G, model)
-            use_accepted_draft_prebuild(gen)
+            stable_metal = metal and disk_embedding and mx.__version__ == "0.32.4"
+            if stable_metal:
+                from adapters.draft_selector import use_host_selector
+                from adapters.verify_stable_sampling import use_stable_verify_sampling
+                use_host_selector(gen.draft)
+                use_stable_verify_sampling(gen, G)
+            if greedy_projection is not None:
+                from adapters.verify_greedy_head import use_greedy_output_head
+
+                use_greedy_output_head(gen, G, greedy_projection, partitioned=partitioned_head is not None)
+            use_accepted_draft_prebuild(
+                gen, prepare_partial=metal and disk_embedding, greedy_scores_only=stable_metal,
+            )
+            if disk_embedding:
+                use_trimmed_draft_prefill(
+                    gen, G, project_context=metal and mx.__version__ == "0.32.4",
+                )
+                if metal:
+                    from adapters.plain_metal import use_fallback_plain_metal
+                    use_fallback_plain_metal(gen, G, offloader, partitioned_head=partitioned_head is not None)
             offloader.defer_slot_write_fence = True
     return gen
 
