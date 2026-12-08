@@ -77,6 +77,37 @@ def _steered_kernel(header):
                      "shared", "alpha", "direction"], output_names=["result"],
     )
 
+
+@lru_cache(maxsize=1)
+def _steered_sum_kernel():
+    return mx.fast.metal_kernel(
+        name="raon_steered_expert_sum",
+        source=r"""
+#pragma METAL fp contract(off)
+const uint index = thread_position_in_grid.x;
+const uint row = index / Outputs;
+const uint col = index % Outputs;
+const uint lane = 0;
+float out = 0.0f;
+// Preserve route order and round each product before adding it.
+for (uint e = 0; e < 6; ++e) {
+    const uint pair = row * 6 + e;
+    const float weight = mix[pair];
+    out += weight == 0.0f ? 0.0f : float(projections[pair * Outputs + col]) * weight;
+}
+""" + _STEERED_STORE,
+        input_names=["projections", "mix", "shared", "alpha", "direction"], output_names=["result"],
+    )
+
+
+def steered_sum(projections, weights, epilogue):
+    outputs = projections.shape[-1]
+    return _steered_sum_kernel()(
+        inputs=[projections, weights, *epilogue],
+        template=[("Outputs", outputs)], grid=(weights.size // 6 * outputs, 1, 1), threadgroup=(128, 1, 1),
+        output_shapes=[(*weights.shape[:-1], outputs)], output_dtypes=[mx.bfloat16],
+    )[0]
+
 _SLOT_PLAN = r"""
 const uint pair = thread_position_in_threadgroup.x;
 constexpr uint Span = 1u << PairBits;

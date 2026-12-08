@@ -17,6 +17,7 @@ class RecurrentVerifier:
         self.groups = []
         self.warmed = set()
         self.steered_down = False
+        self.steered_combined_gate = False
         self.combined_gate = None
         self.combined_widths = set()
         current = []
@@ -97,23 +98,27 @@ class RecurrentVerifier:
         indices, slots, weights = args
         gu, dn = bank.sw.gate_up, bank.sw.down_proj
         width = x.shape[1]
-        if defer_sum and steering is None and width in self.combined_widths:
+        # At smaller widths the extra projection buffer is less effective than direct reduction.
+        combine_steered = steering is not None and self.steered_combined_gate and width >= 6
+        if (defer_sum or combine_steered) and width in self.combined_widths:
             direct = width < 4
             gates = self.combined_gate.project(moe, x, slots, gate_scale, direct=direct)
             if gates is not None:
                 activated, common, plan = gates
+                shared = self.combined_gate.shared_down(moe, common, width)
+                epilogue = (shared, *steering) if steering is not None else None
                 if direct:
                     routed = expert.down_reduce(
                         self.package["_QMV_HEADER"], activated, dn["weight"], dn["scales"], down_scale,
                         slots, None, weights, 4,
                     )
-                    shared = self.combined_gate.shared_down(moe, common, width)
                     ones = mx.ones((*weights.shape[:-1], 1), mx.float32)
                     return (mx.expand_dims(routed, -2), ones, shared), indices
                 from adapters.verify_expert_major_down import project_down
                 projected = project_down(self.package["_QMV_HEADER"], activated, dn["weight"], dn["scales"],
-                                         down_scale, plan, None, tile_routes=True, packed_plan=True)
-                shared = self.combined_gate.shared_down(moe, common, width)
+                                         down_scale, plan, None, tile_routes=epilogue is None, packed_plan=True)
+                if epilogue is not None:
+                    return expert.steered_sum(projected, weights, epilogue), indices
                 return (projected, weights, shared), indices
         epilogue = None
         if steering is not None:
@@ -278,6 +283,13 @@ class RecurrentVerifier:
                      for channels in (4, 8)])
         except (RuntimeError, ValueError):
             return False
+        try:
+            mx.eval(expert.steered_sum(mx.zeros((12, outputs), mx.bfloat16), weights,
+                                       (shared, alpha, direction)))
+        except (RuntimeError, ValueError):
+            pass
+        else:
+            self.steered_combined_gate = True
         return True
 
     def install(self, gen, *, max_rows=8):
