@@ -46,11 +46,10 @@ and requires the standard head with DFlash2 off. [Batch speed and quality by cac
 
 ### Decode optimizations
 
-Raon Engine includes Raon Turbo's Metal optimizations for Raon-1 mini. DFlash2 verification batches
-recurrent and attention operations and reuses expert projections across verification rows. Single-token
-decoding also combines projections to reduce GPU work. The Metal paths select kernels by operation shape
-and device capability across Apple silicon, using the configured SSD-backed expert cache.
-[Decode options](docs/usage.md#faster-decoding) · [Port and validation](docs/benchmarks.md#raon-engine-optimization-validation)
+Raon Engine uses Metal kernels to batch recurrent and attention operations during DFlash2 verification
+and reuse expert projections across verification rows. Single-token decoding also combines projections
+to reduce GPU work. Kernel selection depends on operation shape and GPU capabilities.
+[Decode options](docs/usage.md#faster-decoding)
 
 ## Choosing the cache size
 
@@ -70,7 +69,7 @@ and device capability across Apple silicon, using the configured SSD-backed expe
 | M4 Pro | 7 GiB, 2-bit head + DFlash2 | 79.0 tok/s | 169.0 tok/s | 12.76 GB |
 | M4 Max | 8 GiB, 2-bit head + DFlash2 | 132.1 tok/s | 307.3 tok/s | 14.01 GB |
 
-All rows use Raon Engine `d18dad8`, with five general and five structured prompts per Mac.
+All rows use Raon Engine, with five general and five structured prompts per Mac.
 Each prompt used 3,760 input tokens and generated 300 tokens.
 
 ### M4 Max deployment comparison
@@ -94,8 +93,8 @@ The values below summarize the five general and five structured prompts.
 
 Each deployment used the same five general and five structured prompts, with 3,760 input tokens
 using its own tokenizer and 300 output tokens. Decode excludes prefill and the wait for the first
-token. Raon Engine uses medians from one run on `d18dad8`, and the other models use medians from one
-archived run each. Memory is in decimal GB. Raon, Gemma, and Qwen use macOS peak process footprint.
+token. Each row reports medians from one run. Memory is in decimal GB.
+Raon, Gemma, and Qwen use macOS peak process footprint.
 Inkling uses peak resident set size (RSS), a separate measure of memory resident in RAM.
 
 </details>
