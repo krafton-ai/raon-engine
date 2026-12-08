@@ -9,11 +9,12 @@
 Raon Engine [`4667c3f`](https://github.com/krafton-ai/raon-engine/commit/4667c3fc229f0e8bd621dfe93d1398adde028ad2)
 ports the portable Metal decode paths from Raon Turbo. See the [decode flags and defaults](usage.md#faster-decoding).
 
-On M4 Max, Raon-1 mini used disk-backed embeddings, an 8 GiB expert cache, the 2-bit output
-head, DFlash2 with a 0.25 GB prompt buffer (`--prompt-cache-gb 0.25`), and an 8,192-token prefill
-chunk. The medians below come from one greedy run per engine on the same five general and five
-structured prompts, each with 3,760 input tokens and 300 output tokens. Peak footprint is the
-maximum macOS process footprint during the greedy workload, in decimal GB.
+The original M4 Max port comparison used an earlier Raon-1 mini model runtime, disk-backed embeddings,
+an 8 GiB expert cache, the 2-bit output head, DFlash2 with a 0.25 GB prompt buffer
+(`--prompt-cache-gb 0.25`), and an 8,192-token prefill chunk. The medians below come from one greedy
+run per engine on the same five general and five structured prompts, each with 3,760 input tokens
+and 300 output tokens. Peak footprint is the maximum macOS process footprint during the greedy
+workload, in decimal GB.
 
 | Deployment | General (tok/s) | Structured (tok/s) | Peak footprint (GB) |
 | --- | ---: | ---: | ---: |
@@ -32,11 +33,16 @@ previous Raon Engine commit (`ed4d6b4`) in the corresponding modes.
 
 Each deployment used the same five general and five structured prompts, with 3,760 input tokens under
 its own tokenizer and template and exactly 300 generated tokens. Decode starts at the first output token.
-The Raon Turbo `fb5d0ad` rows report the mean of three run medians ± the 95% confidence interval.
-Raon Engine `4667c3f` and the other models report medians from one run per configuration.
-The runs took place in separate sessions.
+The Raon Engine `d18dad8` rows use the pinned Raon-1 mini MLX revision
+`f4b4a36ab4e72fa29fdad69e08bd27309bf52fcf` and report medians from one run per Mac. The runs used
+the 2-bit head, disk-backed embeddings, an 8,192-token prefill chunk and a 0.25 GB DFlash2 prompt
+buffer where enabled. The other models report medians from one archived run per configuration.
 
-Memory is in decimal GB. The Raon Engine `4667c3f` row reports macOS peak process footprint.
+Runtime traces showed the single-token Metal path on M1 Pro and the compiled DFlash2 verifier with
+fused expert kernels for 2–8 rows on both M4 Pro and M4 Max. M4 Pro recorded 279 MiB of system-wide
+swap writes during its run. M1 Pro and M4 Max recorded zero.
+
+Memory is in decimal GB. The Raon Engine `d18dad8` rows report macOS peak process footprint.
 The historical rows use the larger of peak resident set size (RSS) and peak footprint when both
 are available. Raon Turbo reports the highest value across its three historical runs.
 
@@ -45,7 +51,7 @@ are available. Raon Turbo reports the highest value across its three historical 
 | Model | Deployment | General (tok/s) | Structured (tok/s) | Peak memory (GB) |
 | --- | --- | ---: | ---: | ---: |
 | Raon-1 mini · Raon Turbo `fb5d0ad` | 7 GiB cache, standard head, DFlash2 off | 39.0 ± 0.2 | 39.2 ± 0.1 | 11.76 |
-| Raon-1 mini · Raon Turbo `fb5d0ad` | 7 GiB cache, 2-bit head, DFlash2 off | 42.0 ± 0.0 | 42.4 ± 0.0 | 11.95 |
+| Raon-1 mini · Raon Engine `d18dad8` | 7 GiB cache, 2-bit head, DFlash2 off | 42.39 | 42.60 | 11.95 |
 | Gemma 4 26B-A4B IT | llama.cpp Metal UD-IQ2_XXS, draft off | 24.79 | 24.82 | 8.49 |
 | Qwen3.6-35B-A3B | llama.cpp Metal IQ2_XS, draft off | 35.12 | 35.38 | 9.43 |
 | Inkling 2 Mini | Atomic Engine IQ2_M + DSpark Q8_0 | 8.28 | 29.06 | 9.78 |
@@ -54,7 +60,7 @@ are available. Raon Turbo reports the highest value across its three historical 
 
 | Model | Deployment | General (tok/s) | Structured (tok/s) | Peak memory (GB) |
 | --- | --- | ---: | ---: | ---: |
-| Raon-1 mini · Raon Turbo `fb5d0ad` | 7 GiB cache, 2-bit head, DFlash2 on | 73.1 ± 5.8 | 145.1 ± 9.3 | 13.50 |
+| Raon-1 mini · Raon Engine `d18dad8` | 7 GiB cache, 2-bit head, DFlash2 on | 78.96 | 168.99 | 12.76 |
 | Gemma 4 26B-A4B IT | llama.cpp Metal UD-IQ2_XXS, draft off | 54.38 | 54.54 | 10.17 |
 | Gemma 4 26B-A4B IT | llama.cpp Metal UD-IQ3_S, draft off | 52.17 | 52.38 | 11.51 |
 | Qwen3.6-35B-A3B | llama.cpp Metal IQ2_XS, draft off | 60.48 | 60.48 | 11.70 |
@@ -64,7 +70,7 @@ are available. Raon Turbo reports the highest value across its three historical 
 
 | Model | Deployment | General (tok/s) | Structured (tok/s) | Peak memory (GB) |
 | --- | --- | ---: | ---: | ---: |
-| Raon-1 mini · Raon Engine `4667c3f` | 8 GiB cache, 2-bit head, DFlash2 on | 136.53 | 312.42 | 13.91 |
+| Raon-1 mini · Raon Engine `d18dad8` | 8 GiB cache, 2-bit head, DFlash2 on | 132.12 | 307.32 | 14.01 |
 | Raon-1 mini · Raon Turbo `fb5d0ad` | 8 GiB cache, 2-bit head, DFlash2 on | 121.2 ± 0.2 | 273.5 ± 2.3 | 14.74 |
 | Raon-1 mini · Raon Turbo `fb5d0ad` | 10 GiB cache, 2-bit head, DFlash2 on | 122.4 ± 0.0 | 275.7 ± 0.9 | 16.98 |
 | Gemma 4 26B-A4B IT | MLX NVFP4 + BF16 Assistant | 79.08 | 134.29 | 19.50 |

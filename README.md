@@ -9,8 +9,8 @@ and reads missing experts in the background during generation.
 
 [Quick start](#quick-start) · [Choosing the cache size](#choosing-the-cache-size) · [Speed by Mac](#speed) · [Quality](#quality) · [Usage](docs/usage.md)
 
-**On M4 Max, Raon Engine measured 312.4 tok/s on structured prompts and 136.5 tok/s on general prompts
-at 13.91 GB peak process footprint, using an 8 GiB expert cache, the 2-bit output head and DFlash2.**
+**On M4 Max, Raon Engine measured 307.3 tok/s on structured prompts and 132.1 tok/s on general prompts
+at 14.01 GB peak process footprint, using an 8 GiB expert cache, the 2-bit output head and DFlash2.**
 
 In the Q4_K_M cache-quality evaluation, the 8 GiB score minus the all-expert reference was **+0.4 percentage points** on
 GSM8K and **−2.1 points** on LiveCodeBench v6.
@@ -64,14 +64,14 @@ and device capability across Apple silicon, using the configured SSD-backed expe
 
 ## Speed
 
-| Mac | Measured deployment | Settings | General decode | Structured decode | Peak footprint |
-|---|---|---|---:|---:|---:|
-| M1 Pro | Raon Turbo `fb5d0ad` | 7 GiB, 2-bit head, DFlash2 off | 42.0 tok/s | 42.4 tok/s | 11.95 GB |
-| M4 Pro | Raon Turbo `fb5d0ad` | 7 GiB, 2-bit head + DFlash2 | 73.1 tok/s | 145.1 tok/s | 13.50 GB |
-| M4 Max | Raon Engine `4667c3f` | 8 GiB, 2-bit head + DFlash2 | 136.5 tok/s | 312.4 tok/s | 13.91 GB |
+| Mac | Settings | General decode | Structured decode | Peak footprint |
+|---|---|---:|---:|---:|
+| M1 Pro | 7 GiB, 2-bit head, DFlash2 off | 42.4 tok/s | 42.6 tok/s | 11.95 GB |
+| M4 Pro | 7 GiB, 2-bit head + DFlash2 | 79.0 tok/s | 169.0 tok/s | 12.76 GB |
+| M4 Max | 8 GiB, 2-bit head + DFlash2 | 132.1 tok/s | 307.3 tok/s | 14.01 GB |
 
-The M1 Pro and M4 Pro rows are historical measurements. The [Raon Turbo benchmark](https://github.com/krafton-ai/raon-turbo/blob/268a5021e5070140046f0ca4f3db8b7be9478da4/README.md#speed)
-has newer measurements for Raon Turbo on both Macs.
+All rows use Raon Engine `d18dad8`, with five general and five structured prompts per Mac.
+Each prompt used 3,760 input tokens and generated 300 tokens.
 
 ### M4 Max deployment comparison
 
@@ -87,14 +87,14 @@ The values below summarize the five general and five structured prompts.
 
 | Model | Deployment tested | General decode | Structured decode | Peak memory (GB) |
 |---|---|---:|---:|---:|
-| **Raon-1 mini** | **Raon Engine, 8 GiB expert cache, 2-bit head + DFlash2** | **136.5 tok/s** | **312.4 tok/s** | **13.91** |
+| **Raon-1 mini** | **Raon Engine, 8 GiB expert cache, 2-bit head + DFlash2** | **132.1 tok/s** | **307.3 tok/s** | **14.01** |
 | Gemma 4 26B-A4B IT | MLX NVFP4 + BF16 Assistant | 79.08 tok/s | 134.29 tok/s | 19.50 |
 | Qwen3.6-35B-A3B | MLX NVFP4 + BF16 MTP | 103.63 tok/s | 119.66 tok/s | 25.68 |
 | Inkling 2 Mini | Atomic Engine IQ2_M + DSpark Q8_0 | 31.48 tok/s | 96.84 tok/s | 9.84 (RSS) |
 
 Each deployment used the same five general and five structured prompts, with 3,760 input tokens
 using its own tokenizer and 300 output tokens. Decode excludes prefill and the wait for the first
-token. Raon Engine uses medians from one run on `4667c3f`, and the other models use medians from one
+token. Raon Engine uses medians from one run on `d18dad8`, and the other models use medians from one
 archived run each. Memory is in decimal GB. Raon, Gemma, and Qwen use macOS peak process footprint.
 Inkling uses peak resident set size (RSS), a separate measure of memory resident in RAM.
 

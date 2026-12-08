@@ -148,7 +148,8 @@ The engine restores the configured prompt buffer limit when the request ends.
 ### Metal greedy output head
 
 `--metal-greedy-head` is an optional native Metal path for the pinned Raon-1 mini MLX checkpoint.
-It requires MLX 0.32.4, macOS 27 or later, an Xcode macOS 27 SDK, and disk-backed embeddings.
+It requires MLX 0.32.4, macOS 27 or later, an Xcode macOS 27 SDK, disk-backed embeddings, and
+a GPU that can compile the Metal 4.1 tensor-operation shaders.
 Build it with the Python environment that runs Raon Engine and a nanobind source checkout with its
 `ext/robin_map` submodule initialized.
 
