@@ -22,10 +22,18 @@ class DiskEmbedding:
                     raise ValueError(f"{name}: {v['dtype']}, expected BF16")
                 self.rows = np.memmap(f, dtype=np.uint16, mode="r", offset=8 + n + v["data_offsets"][0],
                                       shape=tuple(v["shape"]))
+                # Optional: keep the same bytes on the GPU so a pending token id can index them without a host read.
+                self.table = None
+                if os.environ.get("RAON_GPU_EMBEDDING", "0") == "1":
+                    self.table = mx.array(np.asarray(self.rows)).view(mx.bfloat16)
+                    mx.eval(self.table)
                 return
         raise ValueError(f"{name} not found in {pkg}")
 
     def __call__(self, ids):
+        if self.table is not None:
+            idx = ids if isinstance(ids, mx.array) else mx.array(np.array(ids))
+            return self.table[idx.reshape(-1)].reshape(*idx.shape, self.rows.shape[1])
         idx = np.array(ids)  # token ids are known on the CPU here (prompt, sampled token, draft block)
         return mx.array(self.rows[idx.reshape(-1)]).view(mx.bfloat16).reshape(*idx.shape, self.rows.shape[1])
 
