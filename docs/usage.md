@@ -34,7 +34,9 @@ Each turn only processes the new message: the conversation's KV cache is kept.
 ### Python
 
 ```python
-import sys; sys.path.insert(0, "/path/to/raon-turbo")
+import sys
+
+sys.path.insert(0, "/path/to/raon-engine")
 from engine import Engine
 
 eng = Engine(expert_cache_gb=8)                        # downloads the model if needed

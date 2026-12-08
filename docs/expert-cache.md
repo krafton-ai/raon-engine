@@ -12,8 +12,10 @@ stable during your own requests.
 > Peak engine memory ≈ expert cache + other model weights + prompt and KV buffers + optional head and draft.
 
 Cache sizes use GiB. macOS peak process footprint uses decimal GB. In the 3,760-input/300-output
-M4 Max benchmark with the 2-bit head, the peak was **12.18 GB** at 7 GiB and **13.15 GB** at 8 GiB
-with DFlash2 off. With DFlash2 on, the peaks were **13.67 GB** and **14.74 GB**, respectively.
+M4 Max Raon Engine benchmark with the 2-bit head and DFlash2, the peak was **13.91 GB** at 8 GiB.
+[Raon Engine measurements](benchmarks.md#raon-engine-optimization-validation).
+In the earlier Raon Turbo benchmark with DFlash2 off, the peaks were **12.18 GB** at 7 GiB and
+**13.15 GB** at 8 GiB. With DFlash2 on, the peaks were **13.67 GB** and **14.74 GB**, respectively.
 [Memory measurements](benchmarks.md#m4-max-cache-and-dflash2-settings-on-the-300-token-workload) ·
 [Per-Mac cache matrix](mac-cache-matrix.md)
 
