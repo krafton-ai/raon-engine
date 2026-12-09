@@ -558,9 +558,11 @@ class Engine:
     def _pipeline_ok(self):
         """Gemma 4 and Qwen4 MoE: on unless RAON_PLAIN_PIPELINE=0, except Qwen4 MoE with its embedding tables on disk:
         a step's rows need its token on the CPU, so the step would wait for it anyway (measured: no gain). Raon-1 mini:
-        never (its plain loop is unchanged)."""
+        opt-in (RAON_PLAIN_PIPELINE=1) for plain decoding without a draft, with the embedding on the GPU
+        (RAON_GPU_EMBEDDING=1)."""
         if self.ad.OFFLOAD:
-            return False
+            return (os.environ.get("RAON_PLAIN_PIPELINE", "0") == "1" and self.gen is None and self.off.plain_decode
+                    and getattr(getattr(self.model.model.embed_tokens, "_disk", None), "table", None) is not None)
         return os.environ.get("RAON_PLAIN_PIPELINE") != "0" and not self.disk_embedding
 
     def _tokens_spec(self, first, max_tokens):
@@ -673,7 +675,7 @@ class Engine:
                 cur = nxt
                 ahead = i + 1 < max_tokens
                 if ahead:
-                    marks = step_marks(self.cache)
+                    marks = None if self.ad.OFFLOAD else step_marks(self.cache)  # Raon-1 mini: dropped from the tail
                     nxt = step(cur)  # feeds token t (still pending) and starts token t+1
                 y = int(cur.item())
                 # already in the cache when the consumer stops here (unless it is undone below)

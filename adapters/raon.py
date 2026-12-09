@@ -252,6 +252,11 @@ def greedy(G, logits):
     return int(G["_greedy_row"](logits).item())
 
 
+def next_token(G, logits):
+    """greedy() as a pending array: the pipelined decode (RAON_PLAIN_PIPELINE=1) feeds it to the next step."""
+    return G["_greedy_row"](logits)
+
+
 def sampling(G, temperature=0.0, top_p=1.0, *, top_k=0, seed=None):
     return G["SamplingParams"](temperature=temperature, top_p=top_p, top_k=top_k, seed=seed)
 
