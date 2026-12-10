@@ -46,6 +46,9 @@ def add_engine_args(ap):
                          "experts = 13.5; 8 needs about 14 GB in all). Gemma 4 26B-A4B and Qwen4 MoE: experts on disk "
                          "with a cache of this size, from 8 experts per layer up to all experts (12.0 and 16.9 GiB); "
                          "unset = fully in memory")
+    ap.add_argument("--resident-tables", action="store_true",
+                    help="Qwen4 MoE with --expert-cache-gb: keep the token embedding and the n-gram PLE tables in "
+                         "memory (11.0 GiB more) instead of reading their rows from disk; same outputs")
     ap.add_argument("--cache-split", choices=CACHE_SPLITS, default=None,
                     help="how the expert cache is split over the MoE layers: plan = more slots where misses "
                          "weigh more (measured per cache size; Raon-1 mini's default); even = the same number per layer "
@@ -88,7 +91,7 @@ def engine_from(a):
                   prompt_mode=a.prompt_mode, cache_split=a.cache_split, draft_packed_codebooks=a.draft_packed_codebooks,
                   draft_request_consensus=a.draft_request_consensus, retired_slot_reads=a.retired_slot_reads,
                   metal_greedy_head=a.metal_greedy_head, partitioned_head=a.partitioned_head,
-                  sampled_draft_reentry=a.sampled_draft_reentry)
+                  sampled_draft_reentry=a.sampled_draft_reentry, resident_tables=a.resident_tables)
 
 
 def show(r):

@@ -18,7 +18,12 @@ Prompts (every call with more than one token) use the exact experts, so the outp
 - scratch: per layer, the experts the prompt uses are copied from the cache or read from disk into a scratch
   buffer of all experts and computed there, while the next layer's likely experts are read into a second one.
   About 0.9 GB more memory than pool; faster on long prompts.
-On a cold start, free cache slots are filled with the prompt's most used experts.
+On a cold start, free cache slots are filled with the prompt's most used experts. Families with PROMPT_ADMIT_ROWS
+(affine MoE models; not Raon-1 mini) also give the cache the experts of each prompt call's last rows as decode tokens
+would: in order of last use they become the most recently used, the uncached ones copied in from the scratch buffer
+over the least recently used. Most experts the first answer tokens miss are ones the prompt's end used; without this
+they start on a cache that holds the previous answer's experts. Only the last rows: the experts of a whole long prompt
+would push out the ones the answer needs.
 
 The model specifics come from the adapter passed in (Raon-1 mini: adapters/raon.py; MoE models with affine experts:
 adapters/affine_moe.py and its family modules, which patch their own MoE calls and use decode_layer/prompt_layer
@@ -112,6 +117,12 @@ def _chunks(items, n):
             out.append(items[i:i + m])
         i += m
     return out
+
+
+def _recent(ids):
+    """The distinct experts of a prompt's router ids (flat, in row order) in order of last use, the most recent last."""
+    u, i = np.unique(ids[::-1], return_index=True)
+    return u[np.argsort(-i, kind="stable")].tolist()
 
 
 class LayerCache:
@@ -210,6 +221,21 @@ class LayerCache:
                 self.np[k][s] = buf_np[k][e]
             self._place(e, s)
 
+    def admit(self, experts, buf_np, copier):
+        """Prompt (PROMPT_ADMIT_ROWS): `experts` (most recent last, the last cap of them) become the most recently
+        used; the uncached ones are copied from buf_np (row = expert id) into free slots or over the least recently
+        used."""
+        experts = experts[-self.cap:]
+        protect, copies = set(experts), []
+        for e in experts:
+            if e in self.slot:
+                self.slot.move_to_end(e)
+                continue
+            s = self._take(protect)
+            copies.append((s, e))
+            self._place(e, s)
+        wait([copier.submit(_copy_rows, self.np, buf_np, part) for part in _chunks(copies, COPY_THREADS)])
+
     def install(self):
         if self.gs_dirty and self.gs is not None:
             self.ad.install_experts(self.sw, self.pool, mx.array(self.gs["gu"]), mx.array(self.gs["dn"]))
@@ -273,6 +299,9 @@ class Offload:
                 raise ValueError(f"expert cache must be {lo:.4g} to {hi:.4g} GiB for this model (all experts: "
                                  f"{hi:.4g}), got {budget_gib}")
         self.fill = fill
+        # prompts (scratch mode): the cache takes the experts of this many last rows of each prompt call as decode
+        # tokens would (see the module docstring); 0: only free slots are filled
+        self.prompt_admit = getattr(adapter, "PROMPT_ADMIT_ROWS", 0)
         n_exp = self.store.n_experts
         beta = self.beta = (turbo_beta(budget_gib, self.store) if getattr(adapter, "TURBO_BETA", None) is None
                             else adapter.TURBO_BETA)
@@ -318,6 +347,8 @@ class Offload:
         self.retired_slot_reads = None
         self.enable_retired_slot_reads = False
         self.plain_shared_gate = None
+        self.plain_pipeline = False  # engine: token t+1 is built before token t is read (see Engine._tokens)
+        self.hold_reads = False  # drop_token: the next boundary leaves the started reads in flight
         self.copier = ThreadPoolExecutor(COPY_THREADS) if prompt_mode == "scratch" else None
         if hasattr(adapter, "patch_offload"):
             adapter.patch_offload(self, model)  # the family patches its own MoE calls (decode_layer, prompt_layer)
@@ -490,6 +521,14 @@ class Offload:
         """Record an output that depends on all readers of the current routes."""
         self._verify_slot_reads = self.stash_all, output
 
+    def drop_token(self):
+        """The engine undid the decode token just built (its reads are done): forget its routes, it is not
+        accounted. Its boundary already accounted the token before it, one boundary early, so the next boundary does
+        not publish the reads that started: without the undone token they would still be in flight there."""
+        self.stash, self.stash_all = {}, None
+        self._verify_slot_reads = self._completed_routes = None
+        self.hold_reads = True
+
     def complete_plain_token(self):
         """Record that the sampled token has materialized its expert reads."""
         self._completed_routes = self.stash_all
@@ -497,7 +536,7 @@ class Offload:
     def start_token(self, *inputs):
         completed = self._completed_routes is not None and self._completed_routes is self.stash_all
         reads = self._verify_slot_reads
-        fallback = self.plain_decode and reads is not None and reads[0] is self.stash_all
+        fallback = (self.plain_decode or self.plain_pipeline) and reads is not None and reads[0] is self.stash_all
         if completed or fallback:
             # The first MoE's inputs only use this token's dense layers and attention.
             mx.async_eval(*inputs)
@@ -571,8 +610,9 @@ class Offload:
         """Publish completed reads, account routes and refresh for the next token."""
         ids, before_slot_write = self.collect_boundary_routes()
         early = self.retired_slot_reads
+        hold, self.hold_reads = self.hold_reads, False  # see drop_token
         for layer, cache in self.caches.items():
-            if early is None or not early.consume(layer):
+            if not hold and (early is None or not early.consume(layer)):
                 cache.publish()
         for layer, routes in ids.items():
             self.caches[layer].account(routes, before_slot_write)
@@ -593,7 +633,10 @@ class Offload:
             self.stash_all = mx.concatenate([v.reshape(-1) for v in self.stash.values()])
             mx.async_eval(self.stash_all)
         slots, w = _turbo_map(c.table_mx, indices, weights, c.dummy_mx)
-        return sw(x, slots), w.astype(weights.dtype)
+        y = sw(x, slots)
+        if self.plain_pipeline and c.layer == self.order[-1]:
+            self.record_verify_slot_reads(y)  # the slot-write fence waits on this token's last MoE, not its sample
+        return y, w.astype(weights.dtype)
 
     def prompt_layer(self, c, sw, x, indices, guess_x=None):
         """Adapter hook (affine families): a multi-token call of one MoE layer, the model's switch module on a
@@ -676,6 +719,8 @@ class Offload:
         mx.eval(out)
         if self.fill and c.free:
             c.fill_free(cnt, buf_np)
+        if self.prompt_admit:
+            c.admit(_recent(idx[-self.prompt_admit * indices.shape[-1]:]), buf_np, self.copier)
         c.gs_dirty = True
         return out
 

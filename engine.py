@@ -7,11 +7,12 @@ expert offload when an expert cache size is given.
 A request is rendered with the chat template. If the text starts with the text already in the KV cache (the previous
 turn: prompt, answer, end-of-turn marker), only the rest is prefilled; otherwise the cache is rebuilt. The
 linear-attention layers keep a running state that cannot be rewound, so reuse is prefix-only."""
-import copy, json, sys, time
+import copy, json, os, sys, time
 from contextlib import nullcontext
 from pathlib import Path
 import mlx.core as mx
-from mlx_lm.models.cache import RotatingKVCache, can_trim_prompt_cache, trim_prompt_cache
+from mlx_lm.models.cache import (ArraysCache, KVCache, RotatingKVCache, can_trim_prompt_cache,
+                                  trim_prompt_cache)
 from mlx_lm.sample_utils import make_sampler
 
 HERE = Path(__file__).resolve().parent
@@ -48,9 +49,34 @@ def model_dir(name, revision, ad=adapter):
     return snapshot_download(name, revision=revision, allow_patterns=ad.PATTERNS)
 
 
+def step_marks(cache):
+    """What one decode step changes in each layer's cache, to undo it (undo_step), or None for a cache of another kind:
+    a KV cache's position (trim(1) moves it back; the step's key and value are overwritten later; a sliding window's
+    entry that the step overwrote is the oldest, outside every later window), a recurrent cache's state arrays (a step
+    replaces them, it does not change them in place)."""
+    marks = []
+    for c in cache:
+        for c in getattr(c, "caches", (c,)):  # CacheList: Qwen4 MoE's attention layers
+            if isinstance(c, ArraysCache):
+                marks.append((c, list(c.cache)))
+            elif type(c) in (KVCache, RotatingKVCache) and getattr(c, "keep", 0) == 0:
+                marks.append((c, None))
+            else:
+                return None
+    return marks
+
+
+def undo_step(marks):
+    for c, arrays in marks:
+        if arrays is None:
+            c.trim(1)
+        else:
+            c.cache[:] = arrays
+
+
 class Resident:
     """Stands in for the expert offload when the whole model is in memory: nothing is read from disk."""
-    plain_decode = False
+    plain_decode = plain_pipeline = defer_slot_write_fence = False
     beta = None
 
     def reset_stats(self):
@@ -60,6 +86,9 @@ class Resident:
         return dict(hit_rate=1.0, n_read=0, dropped=0)
 
     def complete_plain_token(self):
+        pass
+
+    def drop_token(self):
         pass
 
     def finish(self):
@@ -90,14 +119,15 @@ def prefill_rows(model, rows, cache, chunk):
 class Engine:
     """expert_cache_gb: memory of the expert cache in GiB. Raon-1 mini: 4 to 10 (default 8). Gemma 4 26B-A4B and Qwen4
     MoE: None (default) runs them fully in memory; a size from top_k experts per layer up to all experts turns the
-    expert offload on (prompt mode scratch, slots spread evenly). prompt_mode and cache_split default to pool and plan
+    expert offload on (prompt mode scratch, slots spread evenly), and Qwen4 MoE's token embedding and n-gram PLE tables
+    are then read from disk unless resident_tables. prompt_mode and cache_split default to pool and plan
     for Raon-1 mini, scratch and even for the others."""
 
     def __init__(self, model=REPO, revision=None, expert_cache_gb=None, prefill_chunk=PREFILL_CHUNK,
                  enable_thinking=False, fill=True, reasoning_effort=None, two_stage_head=False, draft=False,
                  prompt_mode=None, prompt_cache_gb=PROMPT_CACHE_GB, cache_split=None, draft_packed_codebooks=None,
                  draft_request_consensus=False, retired_slot_reads=False, metal_greedy_head=False,
-                 partitioned_head=None, sampled_draft_reentry=False):
+                 partitioned_head=None, sampled_draft_reentry=False, resident_tables=False):
         self.ad = ad = adapters.for_model(model, revision)
         if ad.OFFLOAD:  # Raon-1 mini
             expert_cache_gb = 8 if expert_cache_gb is None else expert_cache_gb
@@ -112,6 +142,8 @@ class Engine:
         if expert_cache_gb is not None and float(expert_cache_gb).is_integer():
             expert_cache_gb = int(expert_cache_gb)
         self.offload = offload = ad.OFFLOAD or expert_cache_gb is not None
+        if resident_tables and (ad.OFFLOAD or not offload or not hasattr(ad, "use_disk_tables")):
+            raise ValueError("resident_tables: only for Qwen4 MoE with an expert cache size")
         if revision is None and (ad is adapter or model.lower() == ad.REPO.lower()):
             revision = ad.REVISION  # Raon-1 mini (any repo, as before) and the default repos: the pinned revision
         if not ad.OFFLOAD:
@@ -173,7 +205,9 @@ class Engine:
         elif offload:
             if not ad.moe_layers(self.model):
                 raise ValueError(f"this {ad.NAME} model has no routed experts: leave the expert cache size unset")
-            self.disk_embedding = False
+            # Qwen4 MoE: the token embedding and the n-gram PLE tables are read from disk too (11.0 GiB less memory)
+            self.disk_embedding = (not resident_tables and hasattr(ad, "use_disk_tables")
+                                   and ad.use_disk_tables(self.model, self.pkg))
             self.off = Offload(self.model, self.pkg, expert_cache_gb, fill=fill, prompt_mode=prompt_mode,
                                cache_split=cache_split, ad=ad)
         else:
@@ -238,7 +272,8 @@ class Engine:
             print(f"[Raon Engine {__version__} | {ad.NAME} expert offload | load {load_s:.1f} s, memory {mem:.1f} GB, "
                   f"beta {off.beta}, expert cache {expert_cache_gb} GiB ({sum(off.caps)} slots, "
                   f"{expert_cache_gb / hi:.0%} of all experts; allowed {lo:.4g} to {hi:.4g} GiB), prompt mode "
-                  f"{prompt_mode}, cache split even, prefill chunk {prefill_chunk}]", file=sys.stderr)
+                  f"{prompt_mode}, cache split even, embedding tables {'on disk' if self.disk_embedding else 'in memory'}, "
+                  f"prefill chunk {prefill_chunk}]", file=sys.stderr)
         else:
             print(f"[Raon Engine {__version__} | {ad.NAME} in memory | load {load_s:.1f} s, memory {mem:.1f} GB, "
                   f"prefill chunk {prefill_chunk}]", file=sys.stderr)
@@ -461,6 +496,10 @@ class Engine:
         sampler = None if temperature <= 0 else make_sampler(
             temp=temperature, top_p=top_p if top_p < 1 else 0.0, top_k=top_k,
         )
+        self._fed_ahead = None
+        if self._pipeline_ok():
+            yield from self._tokens_pipelined(first, max_tokens, sampler)
+            return
         y = first
         for _ in range(max_tokens):
             lg = self.model(mx.array([[y]]), cache=self.cache)[0, -1]
@@ -472,6 +511,58 @@ class Engine:
             if self.off.plain_decode:
                 self.off.complete_plain_token()
             yield y
+
+    def _pipeline_ok(self):
+        """Gemma 4 and Qwen4 MoE: on unless RAON_PLAIN_PIPELINE=0, except Qwen4 MoE with its embedding tables on disk:
+        a step's rows need its token on the CPU, so the step would wait for it anyway (measured: no gain). Raon-1 mini:
+        never (its plain loop is unchanged)."""
+        if self.ad.OFFLOAD:
+            return False
+        return os.environ.get("RAON_PLAIN_PIPELINE") != "0" and not self.disk_embedding
+
+    def _tokens_pipelined(self, first, max_tokens, sampler):
+        """Same tokens as the plain loop, one step ahead: token t+1 is built and submitted from token t's pending id
+        before the host reads token t, so Python, the embedding and the next token's first layers no longer leave the
+        GPU idle at the token boundary. The expert cache fence waits on the last MoE output instead of the sample.
+        When the caller stops early (end of sequence, stop string), the step fed ahead is in the cache already. It is
+        undone (step_marks), so the KV cache, the recurrent state and the expert cache end as after the plain loop,
+        which feeds that token with the end of turn as a prompt call; only the random state has drawn one more sample.
+        A cache that cannot be undone keeps it (_decode feeds the rest of the tail)."""
+        off = self.off
+        off.plain_pipeline = off.defer_slot_write_fence = True
+        marks = None
+
+        def step(y):
+            lg = self.model(y.reshape(1, 1), cache=self.cache)[0, -1]
+            if sampler is None:
+                nxt = self.ad.next_token(self.G, lg)
+            else:
+                lp = lg.astype(mx.float32)
+                nxt = sampler((lp - mx.logsumexp(lp, axis=-1, keepdims=True))[None])
+            mx.async_eval(nxt)
+            return nxt
+
+        try:
+            nxt = step(mx.array([first], dtype=mx.uint32))
+            for i in range(max_tokens):
+                cur = nxt
+                ahead = i + 1 < max_tokens
+                if ahead:
+                    marks = step_marks(self.cache)
+                    nxt = step(cur)  # feeds token t (still pending) and starts token t+1
+                y = int(cur.item())
+                # already in the cache when the consumer stops here (unless it is undone below)
+                self._fed_ahead = y if ahead and marks is None else None
+                yield y
+        except GeneratorExit:
+            if ahead and marks is not None:
+                mx.eval(nxt)  # the step is done, its expert slot reads too
+                undo_step(marks)
+                off.drop_token()
+            raise
+        finally:
+            off.plain_pipeline = False
+            off.defer_slot_write_fence = type(off).defer_slot_write_fence
 
     def _collect(self, tokens, stop, on_text):
         """Consume generated ids up to an end-of-sequence token or a stop string, streaming text to on_text.
@@ -507,20 +598,32 @@ class Engine:
         head = (adapter.head_request(self.G, self.model, adapter.sampling(self.G, temperature, top_p, top_k=top_k))
                 if self.two_stage_head else nullcontext())
         t = time.perf_counter()
-        with head:
-            tokens = self._tokens(new[-1], max_tokens, temperature, top_p, top_k=top_k)
-            out, finish, cut, full, answer = self._collect(tokens, stop, on_text)
+        tokens = self._tokens(new[-1], max_tokens, temperature, top_p, top_k=top_k)
+        try:
+            with head:
+                out, finish, cut, full, answer = self._collect(tokens, stop, on_text)
+        finally:
+            tokens.close()  # a pipelined loop settles the step it fed ahead
         dt = time.perf_counter() - t
         # A chosen token is fed on the next step, so the last one is not in the cache yet unless the answer ended with
         # the end-of-sequence token. A chat turn is closed as the template renders an earlier answer.
         tail = out[-1:] if (out and finish != "stop") or cut is not None else []
         tail = tail + (self.end_ids if chat else [])
+        stale = False
+        if self._fed_ahead is not None:  # pipelined loop: the last yielded token is already in the cache
+            if tail[:1] == [self._fed_ahead]:
+                tail = tail[1:]
+            else:
+                stale = True  # e.g. end of sequence outside a chat: the next request rebuilds the cache
+            self._fed_ahead = None
         if tail:
             mx.eval(self.model(mx.array([tail]), cache=self.cache))
         self.off.finish()
         self.cache_text = text + full + (self.end_of_turn if chat else "")
         self.cache_ids = self.cache_ids[:n_reused] + new + out + (self.end_ids if chat else [])
         self.cache_tokens = len(self.cache_ids)
+        if stale:
+            self.cache_text, self.cache_ids = "", []
         st = self.off.stats()
         return dict(text=answer, finish_reason=finish, prompt_tokens=n_reused + len(new),
                     reused_tokens=n_reused, prefilled_tokens=len(new), completion_tokens=len(out),

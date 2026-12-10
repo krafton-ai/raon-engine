@@ -74,9 +74,10 @@ curl http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/jso
 | `--thinking` | off | let the model think first |
 | `--max-tokens`, `--temperature`, `--top-p` | 1024, 0, 1 | generation (temperature 0 = greedy) |
 | `--top-k` | 0 | limit sampling to the top 1–64 tokens (0 uses the full vocabulary) |
-| `--prompt-mode` | pool | `scratch`: prompts through a buffer of all experts; faster prompts, about 0.9 GB more memory; same outputs (Gemma 4 and Qwen4 MoE: scratch only) |
+| `--prompt-mode` | pool | `scratch`: prompts through a buffer of all experts; faster prompts, about 0.9 GB more memory; same outputs (Gemma 4 and Qwen4 MoE: scratch only; their prompts also leave the experts of their last tokens in the cache) |
 | `--prefill-chunk` | 8192 | long prompts are processed in chunks of this many tokens (0 = all at once) |
 | `--prompt-cache-gb` | 0.25 | with `--draft`: freed buffers MLX may keep while a prompt is processed (more = slightly faster long prompts, more memory) |
+| `--resident-tables` | off | Qwen4 MoE with `--expert-cache-gb`: keep the token embedding and the n-gram PLE tables in memory (11.0 GiB more) instead of reading their rows from the model files; same outputs |
 | `--cache-split` | plan | `even`: the same number of cache slots in every layer (Gemma 4 and Qwen4 MoE: even only) |
 | `--model`, `--revision` | Raon-1 mini, its tested revision | model location: a Hugging Face repo id or a local folder of Raon-1 mini, Gemma 4 or Qwen4 MoE; Raon-1 mini and the default Gemma 4 and Qwen4 repos are pinned, another repo defaults to its latest revision |
 | `--prompt`, `--system` | | `generate.py`: one question and exit; a system message |
@@ -127,6 +128,9 @@ Set `--decode-concurrency 1` for sequential decoding. The server also accepts `-
   This can change token sequences for a fixed seed. The expert cache stays warm across requests, so a changed
   sampled response can also affect the output of a later request. In the Python API, pass
   `sampled_draft_reentry=True` to `Engine` with `draft=True`.
+- Gemma 4 and Qwen4 MoE: plain decoding submits the next token's step before reading the current token (same tokens
+  and logits; off for Qwen4 MoE with its embedding tables on disk, on with `--resident-tables`). `RAON_PLAIN_PIPELINE=0`
+  turns it off.
 
 ### Compressed DFlash2 codebooks
 
@@ -199,7 +203,7 @@ and the expert cache capacity are configured as before.
 | `engine.py` | model download, conversation KV cache, generation, the draft |
 | `offload.py` | the per-layer expert cache and its plans, routing with the cache bonus, decoding, prompts |
 | `store.py` | expert reads from the model's safetensors that bypass the OS file cache |
-| `embedding.py` | the token embedding read from the model file on demand |
+| `embedding.py` | embedding tables read from the model file on demand (Raon-1 mini's token embedding; Qwen4 MoE's token embedding and n-gram PLE tables) |
 | `adapters/__init__.py` | picks the adapter of a model from its `config.json` `model_type` |
 | `adapters/raon.py` | everything specific to Raon-1 mini, including the cache plans |
 | `adapters/resident.py`, `adapters/gemma4.py`, `adapters/qwen4.py` | Gemma 4 and Qwen4 MoE with their MLX model code: fully in memory, or their MoE calls patched for the expert offload |

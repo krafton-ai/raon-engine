@@ -32,6 +32,11 @@ def greedy(G, logits):
     return int(mx.argmax(logits).item())
 
 
+def next_token(G, logits):
+    """greedy() as a pending array: the pipelined decode feeds it to the next step before reading it."""
+    return mx.argmax(logits)
+
+
 def raw_prefix(tok):
     """A raw completion starts with the BOS token when the chat template writes one (the template adds it for chat)."""
     bos = getattr(tok, "bos_token", None)

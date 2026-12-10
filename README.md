@@ -42,10 +42,21 @@ the package's `config.json`. By default these models run fully in memory with th
 `--expert-cache-gb`, Gemma 4 26B-A4B and Qwen4 MoE keep their routed experts on the SSD with an expert cache of that
 size, as Raon-1 mini does (experimental). Any size from 8 experts per layer up to all experts works (12.0 GiB of
 experts for Gemma 4 26B-A4B, 16.9 GiB for Qwen4 35B-A3B); the slots are spread evenly over the layers (no per-layer
-plans yet), prompts go through a buffer of all experts of a layer (`--prompt-mode scratch`), and the cache bonus is
-a fixed value on the router's logits that is not yet calibrated against quality. The draft, the two-stage head,
-reasoning effort steering and the disk embedding are Raon-1 mini's. Chat templates, stop strings and the server work
-the same way. The next chat turn reuses the previous turn's KV cache. When
+plans yet), prompts go through a buffer of all experts of a layer (`--prompt-mode scratch`) and leave the experts of
+their last tokens in the cache (so the answer does not start on the previous answer's experts), and the cache
+bonus is a fixed value on the router's logits that is not yet calibrated against quality. With the expert cache,
+Qwen4 MoE also reads its token embedding and its n-gram PLE tables (16 hash tables in layer 1, 10.7 GiB) from the
+model files row by row: each call hashes its tokens' n-grams on the CPU and reads only those rows, with the same
+outputs as the tables in memory. A step's rows need its token on the CPU, so the next decode step cannot be submitted
+before the CPU has read the current token; `--resident-tables` keeps the tables in memory (11.0 GiB more) and allows
+the decode pipeline below. Gemma 4's token embedding is also its output head, so it stays in memory. Plain decoding
+of these models builds and submits the next token's step from the current token while it is still on the GPU, then
+reads it, so the GPU does not wait for Python between tokens. The tokens and logits are the same as without it; a step
+built ahead of a stop is undone, so the caches end as without it. Measured decode gain (M4 Max, not an exclusive
+speed test): Gemma 4 26B-A4B in memory 109 → 128 tok/s, with an 8 GiB expert cache 114 → 121; Qwen4 35B-A3B in
+memory 68 → 75, with an 8 GiB expert cache and `--resident-tables` 68 → 70. With the tables on disk it is off (no
+gain measured: the step waits for the token there anyway). `RAON_PLAIN_PIPELINE=0` turns it off. The draft, the two-stage head and reasoning effort
+steering are Raon-1 mini's. Chat templates, stop strings and the server work the same way. The next chat turn reuses the previous turn's KV cache. When
 the template renders an earlier answer differently from how it was generated (Gemma 4 26B-A4B drops the empty thinking
 block it puts after the generation prompt; thinking text is dropped from earlier turns), the cache is cut back to the
 longest common token prefix and only the rest is processed. A cache that cannot be cut back (Qwen4 MoE's recurrent
@@ -168,8 +179,7 @@ and **79.2%**, respectively.
 
 - **Text only.** The server defaults to Batch 1. [Experimental batching](docs/usage.md#experimental-batching) is opt-in.
 - **Other models are not optimized yet.** Gemma 4 and Qwen4 MoE use their MLX model code as it is, with plain
-  decoding (no draft). Their expert cache has no per-layer plans and an uncalibrated cache bonus, and its quality
-  has not been measured.
+  decoding (no draft). Their expert cache has no per-layer plans and an uncalibrated cache bonus.
 - **Not the original model token for token.** Dropping uncached experts trades a small quality risk for speed. What
   is cached depends on earlier requests, so a repeated request on a warm cache can give another answer.
 - **Head and draft after long prompts.** After an 8K-token prompt, `--two-stage-head` and `--draft` can give other

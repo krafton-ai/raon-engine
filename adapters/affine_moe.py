@@ -6,13 +6,16 @@ dequantize to zero weights), so it serves as the slot of dropped experts.
 A family module imports these names and adds where its MoE layers are (moe_layers, expert_tensor_id), its router
 (route_with_bias, router_weight32, guess_experts, top_k, correction_bias) and patch_offload, which swaps the class of its
 own MoE modules for a subclass that calls Offload.decode_layer / Offload.prompt_layer (offload.py). Only the instances of
-this model are changed, so other models with the same classes are not affected. Prompts use prompt mode scratch; there
-are no per-layer cache plans yet (the slots are spread evenly)."""
+this model are changed, so other models with the same classes are not affected. Prompts use prompt mode scratch and
+hand the cache the experts of their last rows (PROMPT_ADMIT_ROWS); there are no per-layer cache plans yet (the slots
+are spread evenly)."""
 import numpy as np
 import mlx.core as mx
 
 EXPERT_OFFLOAD = True  # --expert-cache-gb turns the expert offload on (without it the model runs fully in memory)
 TURBO_CACHE_PLANS = {}  # no per-layer slot plans yet: any cache size, the slots spread evenly over the layers
+# prompts: the cache takes the experts of each prompt call's last rows by last use (offload.py)
+PROMPT_ADMIT_ROWS = 16
 PACKAGE_NAMES = ()
 PROJS = ("gate_proj", "up_proj", "down_proj")
 KINDS = ("weight", "scales", "biases")
