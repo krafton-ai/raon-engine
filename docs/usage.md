@@ -201,9 +201,9 @@ Set `--decode-concurrency 1` for sequential decoding. The server also accepts `-
 - Raon-1 mini, opt-in: `RAON_GPU_EMBEDDING=1` loads the token embedding (1.24 GiB, the same bytes as on disk) into GPU
   memory once. With it, `RAON_PLAIN_PIPELINE=1` lets plain decoding without `--draft` submit the next token's step
   before reading the current token (M4 Max, 8 GiB cache, 512 tokens: greedy +6.18 tok/s, 95% CI [+5.79, +6.50];
-  temperature 0.6 +5.45 tok/s, [+5.27, +6.21]). The tokens of one request are the same as without it. In a chat, the
-  token fed ahead of an end of sequence takes the one-row path instead of the end-of-turn prompt call, so later turns
-  can differ slightly.
+  temperature 0.6 +5.45 tok/s, [+5.27, +6.21]). With the same expert cache contents a request gives the same tokens as
+  without it. A request that ends with an end-of-sequence token has already fed that token through the model, so the
+  expert cache, and with it later requests and chat turns, can differ from a run without the option.
 
 ### Compressed DFlash2 codebooks
 
