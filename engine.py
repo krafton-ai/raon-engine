@@ -1,7 +1,8 @@
 """Engine shared by generate.py and server.py: model download, expert offload, one conversation's KV cache.
 
 The model family comes from the package's config.json (adapters.for_model): Raon-1 mini runs with the expert offload
-and its optional draft and head; Gemma 4 and Qwen4 MoE run fully in memory with their MLX model code.
+and its optional draft and head; Gemma 4 and Qwen4 MoE run fully in memory with their MLX model code, or with the
+expert offload when an expert cache size is given.
 
 A request is rendered with the chat template. If the text starts with the text already in the KV cache (the previous
 turn: prompt, answer, end-of-turn marker), only the rest is prefilled; otherwise the cache is rebuilt. The
@@ -87,12 +88,30 @@ def prefill_rows(model, rows, cache, chunk):
 
 
 class Engine:
-    def __init__(self, model=REPO, revision=None, expert_cache_gb=8, prefill_chunk=PREFILL_CHUNK,
+    """expert_cache_gb: memory of the expert cache in GiB. Raon-1 mini: 4 to 10 (default 8). Gemma 4 26B-A4B and Qwen4
+    MoE: None (default) runs them fully in memory; a size from top_k experts per layer up to all experts turns the
+    expert offload on (prompt mode scratch, slots spread evenly). prompt_mode and cache_split default to pool and plan
+    for Raon-1 mini, scratch and even for the others."""
+
+    def __init__(self, model=REPO, revision=None, expert_cache_gb=None, prefill_chunk=PREFILL_CHUNK,
                  enable_thinking=False, fill=True, reasoning_effort=None, two_stage_head=False, draft=False,
-                 prompt_mode="pool", prompt_cache_gb=PROMPT_CACHE_GB, cache_split="plan", draft_packed_codebooks=None,
+                 prompt_mode=None, prompt_cache_gb=PROMPT_CACHE_GB, cache_split=None, draft_packed_codebooks=None,
                  draft_request_consensus=False, retired_slot_reads=False, metal_greedy_head=False,
                  partitioned_head=None, sampled_draft_reentry=False):
         self.ad = ad = adapters.for_model(model, revision)
+        if ad.OFFLOAD:  # Raon-1 mini
+            expert_cache_gb = 8 if expert_cache_gb is None else expert_cache_gb
+            prompt_mode, cache_split = prompt_mode or "pool", cache_split or "plan"
+        else:
+            prompt_mode, cache_split = prompt_mode or "scratch", cache_split or "even"
+            if expert_cache_gb is not None:
+                if not getattr(ad, "EXPERT_OFFLOAD", False):
+                    raise ValueError(f"{ad.NAME} has no expert offload: leave the expert cache size unset")
+                if prompt_mode != "scratch" or cache_split != "even":
+                    raise ValueError(f"{ad.NAME} expert offload: prompt mode scratch and cache split even only")
+        if expert_cache_gb is not None and float(expert_cache_gb).is_integer():
+            expert_cache_gb = int(expert_cache_gb)
+        self.offload = offload = ad.OFFLOAD or expert_cache_gb is not None
         if revision is None and (ad is adapter or model.lower() == ad.REPO.lower()):
             revision = ad.REVISION  # Raon-1 mini (any repo, as before) and the default repos: the pinned revision
         if not ad.OFFLOAD:
@@ -141,7 +160,8 @@ class Engine:
             check_checkpoint(self.pkg)
         mx.set_cache_limit(256 * 2**20)
         t0 = time.perf_counter()
-        self.model, self.tok = ad.load(self.pkg)
+        # the offload swaps the experts out before anything is evaluated: load lazily so they are never read
+        self.model, self.tok = ad.load(self.pkg) if ad.OFFLOAD or not offload else ad.load(self.pkg, lazy=True)
         self.G = type(self.model).__init__.__globals__
         ad.eval_cache_per_layer(self.model)
         if ad.OFFLOAD:
@@ -149,7 +169,13 @@ class Engine:
             if (metal_greedy_head or partitioned_head is not None) and not self.disk_embedding:
                 raise ValueError("The Metal greedy head requires disk-backed embeddings")
             self.off = Offload(self.model, self.pkg, expert_cache_gb, fill=fill, prompt_mode=prompt_mode,
-                               cache_split=cache_split, plain_decode=not draft and self.disk_embedding)
+                               cache_split=cache_split, ad=ad, plain_decode=not draft and self.disk_embedding)
+        elif offload:
+            if not ad.moe_layers(self.model):
+                raise ValueError(f"this {ad.NAME} model has no routed experts: leave the expert cache size unset")
+            self.disk_embedding = False
+            self.off = Offload(self.model, self.pkg, expert_cache_gb, fill=fill, prompt_mode=prompt_mode,
+                               cache_split=cache_split, ad=ad)
         else:
             self.disk_embedding, self.off = False, Resident()
         self.two_stage_head, self.gen = two_stage_head, None
@@ -206,6 +232,13 @@ class Engine:
             print(f"[Raon Engine {__version__} | load {load_s:.1f} s, memory {mem:.1f} GB, "
                   f"beta {self.off.beta}, expert cache {expert_cache_gb} GiB, prompt mode {prompt_mode}, two-stage head {'on' if two_stage_head else 'off'}, "
                   f"draft {'on' if draft else 'off'}, prefill chunk {prefill_chunk}]", file=sys.stderr)
+        elif offload:
+            off = self.off
+            lo, hi = off.cache_range
+            print(f"[Raon Engine {__version__} | {ad.NAME} expert offload | load {load_s:.1f} s, memory {mem:.1f} GB, "
+                  f"beta {off.beta}, expert cache {expert_cache_gb} GiB ({sum(off.caps)} slots, "
+                  f"{expert_cache_gb / hi:.0%} of all experts; allowed {lo:.4g} to {hi:.4g} GiB), prompt mode "
+                  f"{prompt_mode}, cache split even, prefill chunk {prefill_chunk}]", file=sys.stderr)
         else:
             print(f"[Raon Engine {__version__} | {ad.NAME} in memory | load {load_s:.1f} s, memory {mem:.1f} GB, "
                   f"prefill chunk {prefill_chunk}]", file=sys.stderr)

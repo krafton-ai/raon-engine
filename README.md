@@ -38,9 +38,14 @@ venv/bin/python generate.py --expert-cache-gb 8 --two-stage-head --draft --promp
 ### Other models
 
 `--model` also takes Gemma 4 and Qwen4 MoE packages (a Hugging Face repo id or a local folder). The family is read from
-the package's `config.json`. These models run fully in memory with their MLX model code: the expert cache, the draft,
-the two-stage head and reasoning effort steering are Raon-1 mini's, and the expert cache options are ignored. Chat
-templates, stop strings and the server work the same way. The next chat turn reuses the previous turn's KV cache. When
+the package's `config.json`. By default these models run fully in memory with their MLX model code. With
+`--expert-cache-gb`, Gemma 4 26B-A4B and Qwen4 MoE keep their routed experts on the SSD with an expert cache of that
+size, as Raon-1 mini does (experimental). Any size from 8 experts per layer up to all experts works (12.0 GiB of
+experts for Gemma 4 26B-A4B, 16.9 GiB for Qwen4 35B-A3B); the slots are spread evenly over the layers (no per-layer
+plans yet), prompts go through a buffer of all experts of a layer (`--prompt-mode scratch`), and the cache bonus is
+a fixed value on the router's logits that is not yet calibrated against quality. The draft, the two-stage head,
+reasoning effort steering and the disk embedding are Raon-1 mini's. Chat templates, stop strings and the server work
+the same way. The next chat turn reuses the previous turn's KV cache. When
 the template renders an earlier answer differently from how it was generated (Gemma 4 26B-A4B drops the empty thinking
 block it puts after the generation prompt; thinking text is dropped from earlier turns), the cache is cut back to the
 longest common token prefix and only the rest is processed. A cache that cannot be cut back (Qwen4 MoE's recurrent
@@ -55,7 +60,8 @@ new message. Raon-1 mini's template renders earlier answers back unchanged, so i
 
 ```bash
 venv/bin/python generate.py --model mlx-community/gemma-4-26b-a4b-it-4bit
-venv/bin/python server.py --model mlx-community/Qwen4-35B-A3B-4bit-text
+venv/bin/python generate.py --model mlx-community/gemma-4-26b-a4b-it-4bit --expert-cache-gb 8   # experts on SSD
+venv/bin/python server.py --model mlx-community/Qwen4-35B-A3B-4bit-text --expert-cache-gb 8
 ```
 
 ### Experimental server batching
@@ -162,7 +168,8 @@ and **79.2%**, respectively.
 
 - **Text only.** The server defaults to Batch 1. [Experimental batching](docs/usage.md#experimental-batching) is opt-in.
 - **Other models are not optimized yet.** Gemma 4 and Qwen4 MoE use their MLX model code as it is, with plain
-  decoding (no draft).
+  decoding (no draft). Their expert cache has no per-layer plans and an uncalibrated cache bonus, and its quality
+  has not been measured.
 - **Not the original model token for token.** Dropping uncached experts trades a small quality risk for speed. What
   is cached depends on earlier requests, so a repeated request on a warm cache can give another answer.
 - **Head and draft after long prompts.** After an 8K-token prompt, `--two-stage-head` and `--draft` can give other

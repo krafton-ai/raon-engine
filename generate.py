@@ -6,7 +6,8 @@
 
 Chat commands: /reset forgets the conversation, /exit (or an empty line) quits.
 First run downloads the model from Hugging Face (see engine.py REPO, 18.7 GB); the experts are read from it directly
-(no second copy). --model also takes Gemma 4 and Qwen4 MoE, which run fully in memory. For an HTTP API use server.py.
+(no second copy). --model also takes Gemma 4 and Qwen4 MoE, which run fully in memory, or with their experts on disk
+when --expert-cache-gb is given. For an HTTP API use server.py.
 See README.md."""
 import argparse, sys
 from pathlib import Path
@@ -36,20 +37,25 @@ def positive_int(v):
 def add_engine_args(ap):
     ap.add_argument("--model", default=REPO,
                     help="Hugging Face repo id or a local model folder: Raon-1 mini (default), or Gemma 4 or Qwen4 MoE "
-                         "(fully in memory; the expert cache, draft and head options are Raon-1 mini's)")
+                         "(fully in memory unless --expert-cache-gb is given; the draft and head options are Raon-1 "
+                         "mini's)")
     ap.add_argument("--revision", default=None, help=f"default: the pinned revision for Raon-1 mini ({REVISION[:8]}) and the default "
                                                      f"Gemma 4 and Qwen4 repos, else the latest")
-    ap.add_argument("--expert-cache-gb", type=int, choices=CACHE_GB, default=8,
-                    help="memory for cached experts in GiB (all experts = 13.5); 8 needs about 14 GB in all")
-    ap.add_argument("--cache-split", choices=CACHE_SPLITS, default="plan",
+    ap.add_argument("--expert-cache-gb", type=nonneg(float), default=None,
+                    help=f"memory for cached experts in GiB. Raon-1 mini: {', '.join(map(str, CACHE_GB))} (default 8; all "
+                         "experts = 13.5; 8 needs about 14 GB in all). Gemma 4 26B-A4B and Qwen4 MoE: experts on disk "
+                         "with a cache of this size, from 8 experts per layer up to all experts (12.0 and 16.9 GiB); "
+                         "unset = fully in memory")
+    ap.add_argument("--cache-split", choices=CACHE_SPLITS, default=None,
                     help="how the expert cache is split over the MoE layers: plan = more slots where misses "
-                         "weigh more (measured per cache size); even = the same number per layer (as before)")
+                         "weigh more (measured per cache size; Raon-1 mini's default); even = the same number per layer "
+                         "(the only choice for the other models)")
     ap.add_argument("--prefill-chunk", type=nonneg(int), default=PREFILL_CHUNK, help="prompt tokens per prefill piece (0 = all at once)")
     ap.add_argument("--thinking", action="store_true", help="let the model think first (default off)")
-    ap.add_argument("--prompt-mode", choices=PROMPT_MODES, default="pool",
+    ap.add_argument("--prompt-mode", choices=PROMPT_MODES, default=None,
                     help="how prompts reach the experts: pool = cached experts computed in place, the next "
-                         "layer's read ahead (default); scratch = through a buffer of all experts (about 0.9 GB "
-                         "more memory, faster long prompts); "
+                         "layer's read ahead (Raon-1 mini's default); scratch = through a buffer of all experts (about "
+                         "0.9 GB more memory, faster long prompts; the only choice for the other models); "
                          "same outputs")
     ap.add_argument("--two-stage-head", action="store_true",
                     help="output head in two stages: a 2-bit head picks candidates, the exact head scores them")

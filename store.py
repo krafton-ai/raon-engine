@@ -1,5 +1,6 @@
 """Expert reads straight from the model package's safetensors, so no second copy of the experts is kept. One expert =
-six pieces (up, gate, down codes and scales), each a slice of its layer's stacked tensor. Every read
+the adapter's pieces (Raon-1 mini: six, up, gate, down codes and scales; affine models: nine, gate, up, down weight,
+scales and biases), each a slice of its layer's stacked tensor. Every read
 covers whole 16 KiB pages (staging buffer, then the piece is copied into the slot): macOS serves unaligned F_NOCACHE
 reads partly through the OS file cache, so the experts would stay cached there."""
 import threading
@@ -8,21 +9,18 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import numpy as np
 
-from adapters import model as adapter
-
 try:
     import _expert_readloop
 except ImportError:
     _expert_readloop = None
 
-KEYS = adapter.SLOT_KEYS  # the arrays of one expert slot
 F_NOCACHE = 48  # macOS fcntl: reads bypass the page cache
 ALIGN = 16384
 
 
 def safetensors_headers(pkg):
     """(file, header length, header) of each model-*.safetensors of the package, in file order."""
-    files = sorted(Path(pkg).glob("model-*.safetensors"))
+    files = sorted(Path(pkg).glob("model-*.safetensors")) or sorted(Path(pkg).glob("model.safetensors"))
     if not files:
         raise FileNotFoundError(f"no model-*.safetensors in {pkg}")
     for f in files:
@@ -31,7 +29,7 @@ def safetensors_headers(pkg):
             yield f, n, json.loads(fh.read(n))
 
 
-def locate(pkg):
+def locate(pkg, adapter):
     """(layer, proj, name) -> (file, offset of expert 0, bytes per expert, shape of one expert, dtype, n_experts)."""
     loc = {}
     for f, n, head in safetensors_headers(pkg):
@@ -47,8 +45,9 @@ def locate(pkg):
     return loc
 
 
-def global_scales(pkg):
-    """Per-expert FP32 global scales of gate_up and down, from the package safetensors headers."""
+def global_scales(pkg, adapter):
+    """Per-expert FP32 global scales of gate_up and down, from the package safetensors headers ((None, None) for
+    experts without global scales)."""
     gs = {}
     for f, n, head in safetensors_headers(pkg):
         with open(f, "rb") as fh:
@@ -63,11 +62,12 @@ def global_scales(pkg):
 class PackageStore:
     """The experts read from the package's safetensors (see the module docstring)."""
 
-    def __init__(self, pkg, threads=8):
-        loc = locate(pkg)
+    def __init__(self, pkg, adapter, threads=8):
+        loc = locate(pkg, adapter)
+        self.keys = adapter.SLOT_KEYS  # the arrays of one expert slot
         self.layers, self.n_experts, self.record_bytes, _ = adapter.record_layout(loc)
         self.row = {l: i for i, l in enumerate(self.layers)}
-        self.gs_gate_up, self.gs_down = global_scales(pkg)
+        self.gs_gate_up, self.gs_down = global_scales(pkg, adapter)
         self.fds, self.size = {}, {}
         for f in sorted({v[0] for v in loc.values()}):
             fd = os.open(f, os.O_RDONLY)
@@ -81,10 +81,14 @@ class PackageStore:
         self._native_plans = {}
         if _expert_readloop is not None:
             for layer, pieces in self.pieces.items():
-                plan = _expert_readloop.plan([
-                    (fd, offset, self.size[fd], size, view, dest)
-                    for fd, offset, size, view, dest in pieces
-                ])
+                try:
+                    plan = _expert_readloop.plan([
+                        (fd, offset, self.size[fd], size, view, dest)
+                        for fd, offset, size, view, dest in pieces
+                    ])
+                except ValueError:  # an older build that takes six pieces only: the Python reader
+                    self._native_plans = {}
+                    break
                 needed = max(
                     min(-(-(offset + (expert + 1) * size) // ALIGN) * ALIGN, self.size[fd])
                     - (offset + expert * size) // ALIGN * ALIGN
@@ -110,7 +114,7 @@ class PackageStore:
         mv[:] = memoryview(buf[off - a:off - a + len(mv)])
 
     def submit(self, layer, jobs):
-        """jobs: [(expert, [4 writable byte views])] -> futures (one per piece)."""
+        """jobs: [(expert, [writable byte views, one per slot array])] -> futures (one per piece)."""
         self.n_read += len(jobs)
         return [self.pool.submit(self._read_piece, fd, off0 + e * nb, views[v][at:at + nb])
                 for e, views in jobs for fd, off0, nb, v, at in self.pieces[layer]]
@@ -121,7 +125,7 @@ class PackageStore:
         return [self.pool.submit(self.read_expert, layer, expert, views) for expert, views in jobs]
 
     def read_expert(self, layer, e, views):
-        """Read one expert into its 4 byte views now (in the calling thread): its six pieces in turn."""
+        """Read one expert into its byte views now (in the calling thread): its pieces in turn."""
         if self._native_plans:
             plan, needed = self._native_plans[layer]
             _expert_readloop.read_expert(plan, e, views, self._staging(needed))
@@ -137,5 +141,6 @@ class PackageStore:
 
 
 def byte_views(arrays, i):
-    """Writable byte views of row i of the four arrays (the targets of one expert read)."""
-    return [memoryview(arrays[k][i]).cast("B") for k in KEYS]
+    """Writable byte views of row i of the slot arrays (the targets of one expert read), in the adapter's SLOT_KEYS
+    order (the order of the dict, see offload.numpy_views)."""
+    return [memoryview(a[i]).cast("B") for a in arrays.values()]

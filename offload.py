@@ -18,15 +18,18 @@ Prompts (every call with more than one token) use the exact experts, so the outp
 - scratch: per layer, the experts the prompt uses are copied from the cache or read from disk into a scratch
   buffer of all experts and computed there, while the next layer's likely experts are read into a second one.
   About 0.9 GB more memory than pool; faster on long prompts.
-On a cold start, free cache slots are filled with the prompt's most used experts."""
+On a cold start, free cache slots are filled with the prompt's most used experts.
+
+The model specifics come from the adapter passed in (Raon-1 mini: adapters/raon.py; MoE models with affine experts:
+adapters/affine_moe.py and its family modules, which patch their own MoE calls and use decode_layer/prompt_layer
+below; prompt mode scratch only, no cache plans yet: the slots are spread evenly)."""
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor, wait
 import numpy as np
 import mlx.core as mx
 
-from adapters import model as adapter
 from adapters.raon_pool import POOL_PACKAGE_NAMES, expert_pairs, kernel_class, supports_pool
-from store import KEYS, PackageStore, byte_views
+from store import PackageStore, byte_views
 
 PROMPT_MODES = ("scratch", "pool")
 POOL_PREFETCH = 16  # pool: experts read ahead for the next layer (two buffers of this many)
@@ -45,7 +48,11 @@ def turbo_beta(budget_gib, store):
 
 def layer_caps(budget_gib, n_layers, n_exp, record_bytes, plans, even=False):
     """Cache slots per MoE layer for a cache size in whole GiB that has a plan (adapter.TURBO_CACHE_PLANS); even: the
-    plan's total spread evenly over the layers instead."""
+    plan's total spread evenly over the layers instead. A model without plans: any size, spread evenly (at most all
+    experts of a layer)."""
+    if not plans:
+        slots = min(int(budget_gib * 2**30 // record_bytes), n_layers * n_exp)
+        return [slots // n_layers + (1 if j < slots % n_layers else 0) for j in range(n_layers)]
     if budget_gib not in plans:
         raise ValueError(f"expert cache size must be one of {', '.join(map(str, sorted(plans)))} GiB, got {budget_gib}")
     caps = list(plans[budget_gib])
@@ -55,6 +62,13 @@ def layer_caps(budget_gib, n_layers, n_exp, record_bytes, plans, even=False):
     if even:
         caps = [slots // n_layers + (1 if j < slots % n_layers else 0) for j in range(n_layers)]
     return caps
+
+
+def cache_range(store, top_k):
+    """(smallest, largest) expert cache in GiB of a model without cache plans: top_k slots in every MoE layer, all
+    its experts."""
+    layer = len(store.layers) * store.record_bytes / 2**30
+    return top_k * layer, store.n_experts * layer
 
 
 @mx.compile
@@ -67,10 +81,23 @@ def _turbo_map(table, indices, weights, dummy):
     return ids, mx.where(ksum > 0, kw * (weights.sum(-1, keepdims=True) / mx.maximum(ksum, 1e-30)), 0.0)
 
 
+def numpy_views(arrays, keys):
+    """Zero-copy CPU views of evaluated slot arrays, in `keys` order. BF16 arrays through a 16-bit integer view of the
+    same buffer (numpy has no bfloat16)."""
+    out = {}
+    for k in keys:
+        a = arrays[k]
+        if a.dtype == mx.bfloat16:
+            a = a.view(mx.uint16)
+            mx.eval(a)
+        out[k] = np.array(a, copy=False)
+    return out
+
+
 def _copy_rows(dst, src, pairs):
     """dst[k][e] = src[k][slot] for (e, slot) in pairs (numpy releases the GIL for these copies)."""
     for e, s in pairs:
-        for k in KEYS:
+        for k in dst:
             dst[k][e] = src[k][s]
 
 
@@ -93,6 +120,7 @@ class LayerCache:
     def __init__(self, owner, layer, cap, store, sw, gate, beta):
         self.owner = owner  # the Offload this layer belongs to (the patched model classes find it here)
         self.layer, self.cap, self.store, self.sw, self.gate, self.beta = layer, cap, store, sw, gate, beta
+        self.ad = adapter = owner.ad
         self.bias = adapter.correction_bias(gate)
         self.slot = OrderedDict()  # expert -> slot, least recently used first
         self.free = list(range(cap))[::-1]
@@ -111,15 +139,16 @@ class LayerCache:
         if slot_bytes != store.record_bytes:
             raise ValueError(f"layer {layer}: one expert is {slot_bytes} bytes in the model, {store.record_bytes} in the "
                              "model files")
-        self.np = {k: np.array(self.pool[k], copy=False) for k in KEYS}  # zero-copy CPU views of the pool
-        self.gs = dict(gu=np.zeros(n, np.float32), dn=np.zeros(n, np.float32))
+        self.np = numpy_views(self.pool, store.keys)  # zero-copy CPU views of the pool
+        self.gs = dict(gu=np.zeros(n, np.float32), dn=np.zeros(n, np.float32)) if store.gs_gate_up is not None else None
         self.gs_dirty = self.bias_dirty = self.table_dirty = True
 
     def _place(self, e, s):
         self.slot[e] = s
         self.table[e] = s
-        self.gs["gu"][s] = self.store.gs_gate_up[self.layer][e]
-        self.gs["dn"][s] = self.store.gs_down[self.layer][e]
+        if self.gs is not None:
+            self.gs["gu"][s] = self.store.gs_gate_up[self.layer][e]
+            self.gs["dn"][s] = self.store.gs_down[self.layer][e]
         self.gs_dirty = self.bias_dirty = self.table_dirty = True
 
     def _take(self, protect):
@@ -177,16 +206,17 @@ class LayerCache:
         order = [int(e) for e in np.argsort(-counts, kind="stable") if counts[e] > 0 and int(e) not in self.slot]
         for e in order[: len(self.free)]:
             s = self.free.pop()
-            for k in KEYS:
+            for k in self.np:
                 self.np[k][s] = buf_np[k][e]
             self._place(e, s)
 
     def install(self):
-        if self.gs_dirty:
-            adapter.install_experts(self.sw, self.pool, mx.array(self.gs["gu"]), mx.array(self.gs["dn"]))
+        if self.gs_dirty and self.gs is not None:
+            self.ad.install_experts(self.sw, self.pool, mx.array(self.gs["gu"]), mx.array(self.gs["dn"]))
             self.gs_dirty = False
         else:
-            adapter.install_experts(self.sw, self.pool)
+            self.ad.install_experts(self.sw, self.pool)
+            self.gs_dirty = False
 
     def refresh(self):
         """Push slot weights, global scales, the GPU table and the cache bonus (beta) to the model."""
@@ -212,9 +242,10 @@ class Offload:
     defer_slot_write_fence = False
 
     def __init__(self, model, pkg, budget_gib, fill=True, threads=8, prompt_mode="pool", prefetch=POOL_PREFETCH,
-                 cache_split="plan", *, plain_decode=False):
+                 cache_split="plan", *, ad, plain_decode=False):
         G = type(model).__init__.__globals__
         self.G = G
+        self.ad = adapter = ad
         self.plain_decode = (
             plain_decode and getattr(mx, "__version__", None) == "0.32.4"
             and mx.default_device() == mx.gpu
@@ -231,13 +262,20 @@ class Offload:
         if cache_split not in CACHE_SPLITS:
             raise ValueError(f"unknown cache_split {cache_split!r}: {', '.join(CACHE_SPLITS)}")
         moe = adapter.moe_layers(model)  # [(layer index, switch module, router)]
-        self.store = PackageStore(pkg, threads=threads)
+        self.store = PackageStore(pkg, adapter, threads=threads)
         if [m[0] for m in moe] != self.store.layers:
             self.store.close()
             raise ValueError(f"the model files hold MoE layers {self.store.layers}, the model has {[m[0] for m in moe]}")
+        if not adapter.TURBO_CACHE_PLANS:  # any size from top_k slots per layer up to all experts
+            lo, hi = self.cache_range = cache_range(self.store, adapter.top_k(moe[0][2]))
+            if not lo <= budget_gib <= hi:
+                self.store.close()
+                raise ValueError(f"expert cache must be {lo:.4g} to {hi:.4g} GiB for this model (all experts: "
+                                 f"{hi:.4g}), got {budget_gib}")
         self.fill = fill
         n_exp = self.store.n_experts
-        beta = self.beta = turbo_beta(budget_gib, self.store)
+        beta = self.beta = (turbo_beta(budget_gib, self.store) if getattr(adapter, "TURBO_BETA", None) is None
+                            else adapter.TURBO_BETA)
         try:
             caps = self.caps = layer_caps(budget_gib, len(moe), n_exp, self.store.record_bytes, adapter.TURBO_CACHE_PLANS,
                                           even=cache_split == "even")
@@ -262,14 +300,14 @@ class Offload:
         for c in self.caches.values():
             c.refresh()
         mx.eval(model.parameters(), *[a for s in self.scratch for a in s.values()])
-        self.scratch_np = [{k: np.array(s[k], copy=False) for k in KEYS} for s in self.scratch]
+        self.scratch_np = [numpy_views(s, self.store.keys) for s in self.scratch]
         # pool read-ahead: two buffers of `prefetch` experts; while a layer computes, the next layer's likely uncached
         # experts (guessed from this layer's input with the next router, most used first) are read into one of them
         self.prefetch = prefetch if prompt_mode == "pool" else 0
         self.pf = [{k: mx.zeros((self.prefetch, *v.shape[1:]), v.dtype) for k, v in pool.items()}
                    for _ in range(2 if self.prefetch else 0)]
         mx.eval(*[a for s in self.pf for a in s.values()])
-        self.pf_np = [{k: np.array(s[k], copy=False) for k in KEYS} for s in self.pf]
+        self.pf_np = [numpy_views(s, self.store.keys) for s in self.pf]
         self.pf_ahead = {}  # layer -> (experts in buffer order, futures, buffer index)
         self.pf_exec = ThreadPoolExecutor(4) if self.prefetch else None
         self.stash, self.ahead, self.router32 = {}, {}, {}
@@ -281,7 +319,10 @@ class Offload:
         self.enable_retired_slot_reads = False
         self.plain_shared_gate = None
         self.copier = ThreadPoolExecutor(COPY_THREADS) if prompt_mode == "scratch" else None
-        self._patch(G)
+        if hasattr(adapter, "patch_offload"):
+            adapter.patch_offload(self, model)  # the family patches its own MoE calls (decode_layer, prompt_layer)
+        else:
+            self._patch(G)
         if self.plain_decode:
             from adapters.plain_metal import install
             if install(model, G):
@@ -300,6 +341,7 @@ class Offload:
 
     def _patch(self, G):
         """Patch the package's MoE classes; each patched call finds its Offload through the layer's cache."""
+        adapter = self.ad
         from adapters.verify_expert_reduce import reduce_experts, reduce_single_token
 
         wide_metal_router = mx.default_device() == mx.gpu and getattr(mx, "__version__", None) == "0.32.4"
@@ -541,7 +583,25 @@ class Offload:
         """After a decode loop: account the last token so the cache state carries over."""
         self.boundary()
 
-    def _prompt_layer(self, sw, c, x, indices):
+    def decode_layer(self, c, sw, x, indices, weights):
+        """Adapter hook (affine families): one decode token of one MoE layer on the cache slots. Uncached experts
+        map to the zero slot and their weight is dropped, the kept weights scaled back to the original sum. Returns
+        (the switch module's expert outputs, weights in the router's dtype)."""
+        self.stash[c.layer] = indices
+        if c.layer == self.order[-1]:
+            # all layers' ids of this token in one array, started now: the boundary reads it with one copy
+            self.stash_all = mx.concatenate([v.reshape(-1) for v in self.stash.values()])
+            mx.async_eval(self.stash_all)
+        slots, w = _turbo_map(c.table_mx, indices, weights, c.dummy_mx)
+        return sw(x, slots), w.astype(weights.dtype)
+
+    def prompt_layer(self, c, sw, x, indices, guess_x=None):
+        """Adapter hook (affine families): a multi-token call of one MoE layer, the model's switch module on a
+        scratch buffer that holds the experts the prompt uses. guess_x: the input the next layer's router guesses its
+        experts from (default x)."""
+        return self._prompt_layer(sw, c, x, indices, compute=lambda: sw(x, indices), guess_x=guess_x)
+
+    def _prompt_layer(self, sw, c, x, indices, compute=None, guess_x=None):
         """A multi-token call of one MoE layer, computed on the scratch buffers (see the module docstring)."""
         j = self.order.index(c.layer)
         if j == 0:
@@ -554,7 +614,7 @@ class Offload:
         try:
             if self.prompt_mode == "pool":
                 return self._prompt_layer_pool(sw, c, x, indices)
-            return self._prompt_layer_scratch(sw, c, x, indices, j)
+            return self._prompt_layer_scratch(sw, c, x, indices, j, compute, guess_x)
         except BaseException:
             self._drop_ahead()
             raise
@@ -570,7 +630,14 @@ class Offload:
             wait(futs)
         self.pf_ahead = {}
 
-    def _prompt_layer_scratch(self, sw, c, x, indices, j):
+    def _guess(self, nxt, x, k=None):
+        """The next MoE layer's likely experts from input x (its router weight in float32 is kept per layer)."""
+        w = self.router32.get(nxt.layer)
+        if w is None:
+            w = self.router32[nxt.layer] = self.ad.router_weight32(nxt.gate)
+        return self.ad.guess_experts(nxt.gate, w, x, k)
+
+    def _prompt_layer_scratch(self, sw, c, x, indices, j, compute=None, guess_x=None):
         mx.eval(indices)
         idx = np.array(indices).reshape(-1)
         cnt = np.bincount(idx, minlength=self.store.n_experts)
@@ -590,10 +657,7 @@ class Offload:
         futs += [self.copier.submit(_copy_rows, buf_np, c.np, part) for part in _chunks(copies, COPY_THREADS)]
         nxt = self.next.get(c.layer)
         if nxt is not None:
-            w = self.router32.get(nxt.layer)
-            if w is None:
-                w = self.router32[nxt.layer] = nxt.gate.weight.astype(mx.float32)
-            guess = adapter.guess_experts(nxt.gate, w, x, SCRATCH_GUESS_K)
+            guess = self._guess(nxt, x if guess_x is None else guess_x, SCRATCH_GUESS_K)
             gset = np.nonzero(np.bincount(np.array(guess).reshape(-1), minlength=self.store.n_experts))[0]
             other = self.scratch_np[(j + 1) % 2]
             gjobs = [(int(e), byte_views(other, int(e))) for e in gset if int(e) not in nxt.slot]
@@ -603,8 +667,12 @@ class Offload:
             f.result()
         c.access += len(idx)
         c.hits += int(sum(cnt[e] for e in used if e in c.slot))
-        adapter.install_experts(sw, buf, mx.array(self.store.gs_gate_up[c.layer]), mx.array(self.store.gs_down[c.layer]))
-        out = type(sw)._orig_sorted_down(sw, x, indices)
+        if self.store.gs_gate_up is not None:
+            self.ad.install_experts(sw, buf, mx.array(self.store.gs_gate_up[c.layer]),
+                                    mx.array(self.store.gs_down[c.layer]))
+        else:
+            self.ad.install_experts(sw, buf)
+        out = type(sw)._orig_sorted_down(sw, x, indices) if compute is None else compute()
         mx.eval(out)
         if self.fill and c.free:
             c.fill_free(cnt, buf_np)
@@ -683,7 +751,7 @@ class Offload:
                 mx.eval(out)
                 for e in pre:
                     if e in fill_slot:
-                        for k in KEYS:
+                        for k in c.np:
                             c.np[k][fill_slot[e]] = pbuf_np[k][pf_have[e]]
             for r, E in enumerate(rounds):
                 buf, buf_np = self.scratch[r % 2], self.scratch_np[r % 2]
@@ -703,7 +771,7 @@ class Offload:
                 mx.eval(out)
                 for i, e in enumerate(E):
                     if e in fill_slot:
-                        for k in KEYS:
+                        for k in c.np:
                             c.np[k][fill_slot[e]] = buf_np[k][i]
                 futs = nxt
         except BaseException:
@@ -720,10 +788,7 @@ class Offload:
         nxt = self.next.get(c.layer)
         if not self.prefetch or nxt is None:
             return
-        w = self.router32.get(nxt.layer)
-        if w is None:
-            w = self.router32[nxt.layer] = nxt.gate.weight.astype(mx.float32)
-        cnt = np.bincount(np.array(adapter.guess_experts(nxt.gate, w, x)).reshape(-1), minlength=self.store.n_experts)
+        cnt = np.bincount(np.array(self._guess(nxt, x)).reshape(-1), minlength=self.store.n_experts)
         order = [int(e) for e in np.argsort(-cnt, kind="stable") if cnt[e] > 0 and int(e) not in nxt.slot]
         E = order[: self.prefetch]
         b = (self.order.index(nxt.layer)) % 2

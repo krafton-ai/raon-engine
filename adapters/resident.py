@@ -3,7 +3,7 @@ pass, no expert offload, no draft, no reasoning effort steering (thinking is onl
 A family module imports these names and sets its own package, model types and loader."""
 import mlx.core as mx
 
-OFFLOAD = False  # the expert offload, the draft, the two-stage head and the disk embedding are Raon-1 mini's
+OFFLOAD = False  # Raon-1 mini's features (always-on expert offload, draft, two-stage head, disk embedding)
 EFFORTS = ("none",)  # none turns thinking off
 PATTERNS = ["*.json", "*.jinja", "tokenizer*", "vocab.json", "merges.txt", "model*.safetensors", "README.md",
             "LICENSE*", "NOTICE*"]

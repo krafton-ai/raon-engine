@@ -65,7 +65,7 @@ curl http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/jso
 
 | option | default | meaning |
 |---|---|---|
-| `--expert-cache-gb` | 8 | expert cache: 4, 5, 6, 7, 8, 9 or 10 GiB ([Expert cache guide](expert-cache.md)) |
+| `--expert-cache-gb` | 8 | expert cache: 4, 5, 6, 7, 8, 9 or 10 GiB ([Expert cache guide](expert-cache.md)); Gemma 4 26B-A4B and Qwen4 MoE: unset = fully in memory, a size (8 experts per layer up to all experts) = experts on SSD |
 | `--two-stage-head` | off | output head in two stages ([Faster decoding](#faster-decoding)) |
 | `--draft` | off | speculative decoding with the DFlash2 draft ([Faster decoding](#faster-decoding)) |
 | `--sampled-draft-reentry` | off | resume DFlash2 sooner after partial acceptance during sampling. Requires `--draft` |
@@ -74,10 +74,10 @@ curl http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/jso
 | `--thinking` | off | let the model think first |
 | `--max-tokens`, `--temperature`, `--top-p` | 1024, 0, 1 | generation (temperature 0 = greedy) |
 | `--top-k` | 0 | limit sampling to the top 1–64 tokens (0 uses the full vocabulary) |
-| `--prompt-mode` | pool | `scratch`: prompts through a buffer of all experts; faster prompts, about 0.9 GB more memory; same outputs |
+| `--prompt-mode` | pool | `scratch`: prompts through a buffer of all experts; faster prompts, about 0.9 GB more memory; same outputs (Gemma 4 and Qwen4 MoE: scratch only) |
 | `--prefill-chunk` | 8192 | long prompts are processed in chunks of this many tokens (0 = all at once) |
 | `--prompt-cache-gb` | 0.25 | with `--draft`: freed buffers MLX may keep while a prompt is processed (more = slightly faster long prompts, more memory) |
-| `--cache-split` | plan | `even`: the same number of cache slots in every layer |
+| `--cache-split` | plan | `even`: the same number of cache slots in every layer (Gemma 4 and Qwen4 MoE: even only) |
 | `--model`, `--revision` | Raon-1 mini, its tested revision | model location: a Hugging Face repo id or a local folder of Raon-1 mini, Gemma 4 or Qwen4 MoE; Raon-1 mini and the default Gemma 4 and Qwen4 repos are pinned, another repo defaults to its latest revision |
 | `--prompt`, `--system` | | `generate.py`: one question and exit; a system message |
 | `--host`, `--port` | 127.0.0.1, 8080 | `server.py` |
@@ -202,7 +202,8 @@ and the expert cache capacity are configured as before.
 | `embedding.py` | the token embedding read from the model file on demand |
 | `adapters/__init__.py` | picks the adapter of a model from its `config.json` `model_type` |
 | `adapters/raon.py` | everything specific to Raon-1 mini, including the cache plans |
-| `adapters/resident.py`, `adapters/gemma4.py`, `adapters/qwen4.py` | Gemma 4 and Qwen4 MoE fully in memory with their MLX model code |
+| `adapters/resident.py`, `adapters/gemma4.py`, `adapters/qwen4.py` | Gemma 4 and Qwen4 MoE with their MLX model code: fully in memory, or their MoE calls patched for the expert offload |
+| `adapters/affine_moe.py` | expert offload pieces shared by MoE models with affine-quantized experts (nine-piece records, slots) |
 | `vendor/mlx_lm_qwen4/` | the Qwen4 MoE model code of mlx-lm, not yet in a release ([vendor/README.md](../vendor/README.md)) |
 | `tools/tiny_qwen4.py` | a tiny random Qwen4 package for tests |
 | `adapters/raon_pool.py` | prompt mode pool: the model's expert kernel choice for sub-batches (same bits) |

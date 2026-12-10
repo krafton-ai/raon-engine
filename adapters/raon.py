@@ -174,6 +174,11 @@ def route_verify_cached(G, router, x, bias, table, dummy):
                           activation_header=activation_header)
 
 
+def router_weight32(router):
+    """The router weight in float32 (for guess_experts)."""
+    return router.weight.astype(mx.float32)
+
+
 def guess_experts(router, w32, x, k=None):
     """Likely experts of the next layer from this layer's input (the prompt read-ahead): the k (default top_k) best
     of the router's selection scores per row. w32 = the router weight in float32."""

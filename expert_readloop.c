@@ -5,7 +5,7 @@
 #include <string.h>
 #include <unistd.h>
 
-enum { ALIGN = 16384, PIECES = 6, VIEWS = 4 };
+enum { ALIGN = 16384, MAX_PIECES = 16 };
 static const char *plan_name = "raon.expert_read_plan";
 
 typedef struct {
@@ -14,6 +14,11 @@ typedef struct {
     Py_ssize_t size, dest;
 } Piece;
 
+typedef struct {
+    int pieces, views;  /* file pieces of one expert; destination views (largest view index + 1) */
+    Piece items[MAX_PIECES];
+} Plan;
+
 static void release_plan(PyObject *capsule) {
     free(PyCapsule_GetPointer(capsule, plan_name));
 }
@@ -21,31 +26,34 @@ static void release_plan(PyObject *capsule) {
 static PyObject *plan(PyObject *self, PyObject *args) {
     PyObject *rows;
     if (!PyArg_ParseTuple(args, "O!", &PyList_Type, &rows)) return NULL;
-    if (PyList_GET_SIZE(rows) != PIECES) {
-        PyErr_SetString(PyExc_ValueError, "an expert must have six file pieces");
+    Py_ssize_t n = PyList_GET_SIZE(rows);
+    if (n < 1 || n > MAX_PIECES) {
+        PyErr_SetString(PyExc_ValueError, "an expert must have 1 to 16 file pieces");
         return NULL;
     }
-    Piece *items = calloc(PIECES, sizeof(*items));
-    if (!items) return PyErr_NoMemory();
-    for (int i = 0; i < PIECES; ++i) {
+    Plan *plan = calloc(1, sizeof(*plan));
+    if (!plan) return PyErr_NoMemory();
+    plan->pieces = (int)n;
+    for (int i = 0; i < n; ++i) {
         int fd, view;
         long long offset, file_size;
         Py_ssize_t count, dest;
         if (!PyArg_ParseTuple(PyList_GET_ITEM(rows, i), "iLLnin",
                               &fd, &offset, &file_size, &count, &view, &dest)) {
-            free(items);
+            free(plan);
             return NULL;
         }
         if (fd < 0 || offset < 0 || file_size <= offset || count <= 0 ||
-            view < 0 || view >= VIEWS || dest < 0) {
-            free(items);
+            view < 0 || view >= MAX_PIECES || dest < 0) {
+            free(plan);
             PyErr_SetString(PyExc_ValueError, "invalid expert file piece");
             return NULL;
         }
-        items[i] = (Piece){fd, view, offset, file_size, count, dest};
+        plan->items[i] = (Piece){fd, view, offset, file_size, count, dest};
+        if (view + 1 > plan->views) plan->views = view + 1;
     }
-    PyObject *out = PyCapsule_New(items, plan_name, release_plan);
-    if (!out) free(items);
+    PyObject *out = PyCapsule_New(plan, plan_name, release_plan);
+    if (!out) free(plan);
     return out;
 }
 
@@ -54,26 +62,28 @@ static PyObject *read_expert(PyObject *self, PyObject *args) {
     Py_ssize_t expert;
     if (!PyArg_ParseTuple(args, "OnO!O", &capsule, &expert, &PyList_Type, &views, &staging))
         return NULL;
-    const Piece *items = PyCapsule_GetPointer(capsule, plan_name);
-    if (!items) return NULL;
-    if (PyList_GET_SIZE(views) != VIEWS || expert < 0) {
+    const Plan *plan = PyCapsule_GetPointer(capsule, plan_name);
+    if (!plan) return NULL;
+    const Piece *items = plan->items;
+    const int pieces = plan->pieces, nviews = plan->views;
+    if (PyList_GET_SIZE(views) != nviews || expert < 0) {
         PyErr_SetString(PyExc_ValueError, "invalid expert destinations");
         return NULL;
     }
 
-    Py_buffer buffers[VIEWS] = {0}, raw = {0};
+    Py_buffer buffers[MAX_PIECES] = {{0}}, raw = {0};
     PyObject *result = NULL;
     if (PyObject_GetBuffer(staging, &raw, PyBUF_WRITABLE) < 0) goto cleanup;
     if ((uintptr_t)raw.buf % ALIGN) {
         PyErr_SetString(PyExc_ValueError, "staging buffer is not aligned");
         goto cleanup;
     }
-    for (int i = 0; i < VIEWS; ++i)
+    for (int i = 0; i < nviews; ++i)
         if (PyObject_GetBuffer(PyList_GET_ITEM(views, i), &buffers[i], PyBUF_WRITABLE) < 0) goto cleanup;
 
-    off_t first[PIECES], skip[PIECES];
-    size_t bytes[PIECES];
-    for (int i = 0; i < PIECES; ++i) {
+    off_t first[MAX_PIECES], skip[MAX_PIECES];
+    size_t bytes[MAX_PIECES];
+    for (int i = 0; i < pieces; ++i) {
         const Piece *p = &items[i];
         if (expert >= (p->file_size - p->start) / p->size ||
             p->size > buffers[p->view].len - p->dest) {
@@ -95,7 +105,7 @@ static PyObject *read_expert(PyObject *self, PyObject *args) {
     int error = 0, short_piece = -1;
     ssize_t received = 0;
     Py_BEGIN_ALLOW_THREADS
-    for (int i = 0; i < PIECES; ++i) {
+    for (int i = 0; i < pieces; ++i) {
         const Piece *p = &items[i];
         do {
             received = pread(p->fd, raw.buf, bytes[i], first[i]);
@@ -121,7 +131,7 @@ static PyObject *read_expert(PyObject *self, PyObject *args) {
         result = Py_NewRef(Py_None);
     }
 cleanup:
-    for (int i = 0; i < VIEWS; ++i) if (buffers[i].obj) PyBuffer_Release(&buffers[i]);
+    for (int i = 0; i < MAX_PIECES; ++i) if (buffers[i].obj) PyBuffer_Release(&buffers[i]);
     if (raw.obj) PyBuffer_Release(&raw);
     return result;
 }

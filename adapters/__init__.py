@@ -2,7 +2,8 @@
 
 `model` is Raon-1 mini's adapter: the default, and the one the expert offload, the draft and the benchmark use.
 for_model() picks the adapter of a model (a local folder or a Hugging Face repo id) from its config.json `model_type`.
-Gemma 4 and Qwen4 MoE run fully in memory with their MLX model code (see resident.py)."""
+Gemma 4 and Qwen4 MoE run with their MLX model code, fully in memory (resident.py) or with the expert offload
+(affine_moe.py)."""
 import json
 from importlib import import_module
 from pathlib import Path

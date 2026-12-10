@@ -105,7 +105,7 @@ def one(a):
     else:
         model, tok = load(a.pkg, trust_remote_code=True, lazy=True)
         disk_embedding = use_disk_embedding(model, a.pkg)
-        off = Offload(model, a.pkg, gb, prompt_mode=prompt_mode, cache_split=cache_split,
+        off = Offload(model, a.pkg, gb, prompt_mode=prompt_mode, cache_split=cache_split, ad=adapter,
                       plain_decode=not draft and disk_embedding)
     load_s = time.perf_counter() - t0
     adapter.eval_cache_per_layer(model)
