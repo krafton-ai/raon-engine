@@ -6,11 +6,11 @@ and its optional draft and head; Gemma 4 and Qwen4 MoE run fully in memory with 
 A request is rendered with the chat template. If the text starts with the text already in the KV cache (the previous
 turn: prompt, answer, end-of-turn marker), only the rest is prefilled; otherwise the cache is rebuilt. The
 linear-attention layers keep a running state that cannot be rewound, so reuse is prefix-only."""
-import json, sys, time
+import copy, json, sys, time
 from contextlib import nullcontext
 from pathlib import Path
 import mlx.core as mx
-from mlx_lm.models.cache import can_trim_prompt_cache, trim_prompt_cache
+from mlx_lm.models.cache import RotatingKVCache, can_trim_prompt_cache, trim_prompt_cache
 from mlx_lm.sample_utils import make_sampler
 
 HERE = Path(__file__).resolve().parent
@@ -219,6 +219,7 @@ class Engine:
         self.cache = self.model.make_cache()
         self.ad.set_effort(self.model, self.cache, self.effort)
         self.cache_text, self.cache_tokens, self.cache_ids = "", 0, []
+        self.snap = None  # (text, ids, cache) at the end of the last chat prompt before its generation prompt
 
     def _check_effort(self, effort):
         """Reasoning effort: none (thinking off), low, medium, high, xhigh, max, or None for the model's default.
@@ -232,8 +233,8 @@ class Engine:
             self.effort = effort
             self.reset()
 
-    def render(self, messages, enable_thinking=None):
-        kw = dict(add_generation_prompt=True, tokenize=False)
+    def render(self, messages, enable_thinking=None, add_generation_prompt=True):
+        kw = dict(add_generation_prompt=add_generation_prompt, tokenize=False)
         try:
             on = self.enable_thinking if enable_thinking is None else enable_thinking
             thinking = on and self.effort != "none"  # none turns thinking off
@@ -249,7 +250,14 @@ class Engine:
         (None: the engine's default); enable_thinking: this request's thinking switch (None: the engine's).
         See run() for the other arguments."""
         self.set_effort(reasoning_effort if reasoning_effort is not None else self.default_effort)
-        return self.run(self.render(messages, enable_thinking), chat=True, **kw)
+        text = self.render(messages, enable_thinking)
+        mark = None
+        # the next turn renders this much back unchanged (Raon-1 mini keeps no copy: its text is encoded in one piece)
+        if not self.ad.OFFLOAD and messages and messages[-1].get("role") == "user":
+            base = self.render(messages, enable_thinking, add_generation_prompt=False)
+            if 0 < len(base) < len(text) and text.startswith(base):
+                mark = len(base)
+        return self.run(text, chat=True, snapshot_at=mark, **kw)
 
     def complete(self, prompt, reasoning_effort=None, **kw):
         """Continue raw text (no chat template), like /v1/completions."""
@@ -266,10 +274,14 @@ class Engine:
         finally:
             mx.clear_cache()
 
-    def _run(self, text, chat=True, max_tokens=1024, temperature=0.0, top_p=1.0, stop=None, on_text=None, *, top_k=0):
+    def _run(self, text, chat=True, max_tokens=1024, temperature=0.0, top_p=1.0, stop=None, on_text=None, *, top_k=0,
+             snapshot_at=None):
         """Generate after `text`. If `text` starts with the text already in the KV cache, only the rest is prefilled;
         otherwise the cache is rebuilt. on_text(str) receives decoded pieces as they come. `stop`: list of strings
-        that end the answer (not included). Returns dict(text, finish_reason, token counts, timings, offload stats)."""
+        that end the answer (not included). `snapshot_at`: a character offset in `text` (chat() passes where the
+        generation prompt starts); a model whose cache cannot always be cut back keeps a copy of the cache there, so a
+        later turn that renders this turn differently still reuses the conversation before it.
+        Returns dict(text, finish_reason, token counts, timings, offload stats)."""
         if not isinstance(max_tokens, int) or max_tokens < 1:
             raise ValueError(f"max_tokens must be an integer >= 1, got {max_tokens!r}")
         validate_top_k(top_k)
@@ -280,16 +292,22 @@ class Engine:
         if self.gen is not None:
             return self._run_draft(text, max_tokens, temperature, top_p, stop, on_text, top_k=top_k)
         if self.cache_text and text.startswith(self.cache_text):
-            new = self.encode(text[len(self.cache_text):])
+            new, k = self._split_ids(text, len(self.cache_text), snapshot_at)
         else:
-            new = self._trim_to_common(text)
+            new, k = self._reuse(text, snapshot_at)
         if not new:  # nothing new (same text again): rebuild so there is a token to start from
             self.reset()
-            new = self.encode(text)
+            new, k = self._split_ids(text, 0, snapshot_at)
         n_reused = self.cache_tokens
         try:
             t = time.perf_counter()
-            if len(new) > 1:
+            if k is not None and k < len(new) and self._wants_snapshot(len(new) + max_tokens):
+                if k:
+                    prefill(self.model, new[:k], self.cache, self.prefill_chunk)
+                self.snap = (text[:snapshot_at], self.cache_ids[:n_reused] + new[:k], copy.deepcopy(self.cache))
+                if len(new) - 1 > k:
+                    prefill(self.model, new[k:-1], self.cache, self.prefill_chunk)
+            elif len(new) > 1:
                 prefill(self.model, new[:-1], self.cache, self.prefill_chunk)
             t_pre = time.perf_counter() - t
             return self._decode(text, chat, new, n_reused, t_pre, max_tokens, temperature, top_p, stop, on_text,
@@ -364,23 +382,46 @@ class Engine:
         for row, result in finished:
             on_done(row, result)
 
-    def _trim_to_common(self, text):
+    def _split_ids(self, text, start, mark):
+        """Ids of text[start:], encoded in two pieces at `mark` when start <= mark < len(text). Returns (ids, number of
+        ids before mark or None)."""
+        if mark is not None and start <= mark < len(text):
+            a = self.encode(text[start:mark])
+            return a + self.encode(text[mark:]), len(a)
+        return self.encode(text[start:]), None
+
+    def _wants_snapshot(self, more):
+        """A copy at the prompt's end is kept only for a model in memory whose cache could not be cut back by the next
+        request: recurrent state, or a sliding window that wraps within the `more` tokens still to come this turn.
+        Plain KV caches are cut back instead."""
+        if self.ad.OFFLOAD:
+            return False
+        return any(c.offset + more >= c.max_size if isinstance(c, RotatingKVCache) else not c.is_trimmable()
+                   for c in self.cache)
+
+    def _reuse(self, text, mark):
         """The text does not extend the cached one (e.g. a chat template that renders an earlier answer differently
-        from how it was generated): keep the KV of the longest common token prefix when the cache can be cut back,
-        otherwise start over. Returns the ids still to feed."""
-        ids = self.encode(text)
+        from how it was generated). Keep the KV of the longest common token prefix when the cache can be cut back;
+        otherwise go back to the copy kept at the end of the last chat prompt if the text starts with it; otherwise
+        start over. Returns (ids still to feed, number of them before mark or None)."""
+        ids, k = self._split_ids(text, 0, mark)
+        snap, self.snap = self.snap, None
         n = 0
         if self.cache_ids and can_trim_prompt_cache(self.cache):
             lim = min(len(ids) - 1, len(self.cache_ids))
             while n < lim and ids[n] == self.cache_ids[n]:
                 n += 1
         drop = len(self.cache_ids) - n
+        if snap is not None and len(snap[1]) > n and text.startswith(snap[0]) and len(snap[0]) < len(text):
+            self.cache, self.cache_ids = snap[2], snap[1]
+            self.cache_text, self.cache_tokens = snap[0], len(snap[1])
+            return self._split_ids(text, len(snap[0]), mark)
         if n == 0 or trim_prompt_cache(self.cache, drop) != drop:
             self.reset()
-            return ids
+            return ids, k
         self.cache_ids = self.cache_ids[:n]
         self.cache_text, self.cache_tokens = "", n
-        return ids[n:]
+        return ids[n:], (k - n if k is not None and k >= n else None)
 
     def _tokens(self, first, max_tokens, temperature, top_p, *, top_k=0):
         """The decode loop on the conversation's KV cache: yields token ids, starting by feeding `first`."""

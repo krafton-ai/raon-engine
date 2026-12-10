@@ -42,9 +42,11 @@ the package's `config.json`. These models run fully in memory with their MLX mod
 the two-stage head and reasoning effort steering are Raon-1 mini's, and the expert cache options are ignored. Chat
 templates, stop strings and the server work the same way. The next chat turn reuses the previous turn's KV cache. When
 the template renders an earlier answer differently from how it was generated (Gemma 4 26B-A4B drops the empty thinking
-block it puts after the generation prompt), the cache is cut back to the longest common token prefix and only the rest
-is processed. A cache with recurrent state (Qwen4 MoE, Raon-1 mini) or a sliding window that has already wrapped
-(Gemma 4 past 1,024 tokens) cannot be cut back, so those turns process the whole conversation again.
+block it puts after the generation prompt; thinking text is dropped from earlier turns), the cache is cut back to the
+longest common token prefix and only the rest is processed. A cache that cannot be cut back (Qwen4 MoE's recurrent
+state, Gemma 4's sliding window once a conversation passes 1,024 tokens) keeps a copy taken where the last user turn
+ends, before the generation prompt; the next turn starts from that copy and processes only the earlier answer and the
+new message. Raon-1 mini's template renders earlier answers back unchanged, so it keeps no copy.
 
 | Family | Default package | Download | Model code |
 | --- | --- | --- | --- |
