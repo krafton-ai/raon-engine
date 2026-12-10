@@ -77,6 +77,7 @@ class BatchCLIOptionsTests(unittest.TestCase):
 class EngineBatchTests(unittest.TestCase):
     def run_batch(self, rows, limits, cancel_on_text=False):
         target = engine.Engine.__new__(engine.Engine)
+        target.ad = SimpleNamespace(OFFLOAD=True, NAME="Raon-1 mini")
         target.gen = None
         target.two_stage_head = False
         target.prefill_chunk = 512
@@ -104,6 +105,12 @@ class EngineBatchTests(unittest.TestCase):
         target.off.finish.assert_called_once()
         self.assertEqual(target.reset.call_count, 2)
         return pieces, completed
+
+    def test_other_families_are_rejected(self):
+        target = engine.Engine.__new__(engine.Engine)
+        target.ad = SimpleNamespace(OFFLOAD=False, NAME="Gemma 4")
+        with self.assertRaisesRegex(ValueError, "Raon-1 mini only"):
+            target.run_batch([[1, 2, 3]] * 2, [1, 1], lambda row: False, None, None)
 
     def test_eos_and_limit_are_independent(self):
         pieces, complete = self.run_batch([(65, 97), (0, 98), (67, 99)], (5, 3))
