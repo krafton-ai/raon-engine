@@ -78,7 +78,7 @@ curl http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/jso
 | `--prefill-chunk` | 8192 | long prompts are processed in chunks of this many tokens (0 = all at once) |
 | `--prompt-cache-gb` | 0.25 | with `--draft`: freed buffers MLX may keep while a prompt is processed (more = slightly faster long prompts, more memory) |
 | `--cache-split` | plan | `even`: the same number of cache slots in every layer |
-| `--model`, `--revision` | see `engine.py` | model location |
+| `--model`, `--revision` | Raon-1 mini, its tested revision | model location: a Hugging Face repo id or a local folder of Raon-1 mini, Gemma 4 or Qwen4 MoE; Raon-1 mini and the default Gemma 4 and Qwen4 repos are pinned, another repo defaults to its latest revision |
 | `--prompt`, `--system` | | `generate.py`: one question and exit; a system message |
 | `--host`, `--port` | 127.0.0.1, 8080 | `server.py` |
 | `--experimental-batch` | off | `server.py` |
@@ -200,7 +200,11 @@ and the expert cache capacity are configured as before.
 | `offload.py` | the per-layer expert cache and its plans, routing with the cache bonus, decoding, prompts |
 | `store.py` | expert reads from the model's safetensors that bypass the OS file cache |
 | `embedding.py` | the token embedding read from the model file on demand |
+| `adapters/__init__.py` | picks the adapter of a model from its `config.json` `model_type` |
 | `adapters/raon.py` | everything specific to Raon-1 mini, including the cache plans |
+| `adapters/resident.py`, `adapters/gemma4.py`, `adapters/qwen4.py` | Gemma 4 and Qwen4 MoE fully in memory with their MLX model code |
+| `vendor/mlx_lm_qwen4/` | the Qwen4 MoE model code of mlx-lm, not yet in a release ([vendor/README.md](../vendor/README.md)) |
+| `tools/tiny_qwen4.py` | a tiny random Qwen4 package for tests |
 | `adapters/raon_pool.py` | prompt mode pool: the model's expert kernel choice for sub-batches (same bits) |
 | `bench.py`, `bench_*.jsonl` | speed benchmark and its prompts |
 | `docs/` | README figures and `make_figures.py` that draws them |

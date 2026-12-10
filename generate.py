@@ -6,7 +6,8 @@
 
 Chat commands: /reset forgets the conversation, /exit (or an empty line) quits.
 First run downloads the model from Hugging Face (see engine.py REPO, 18.7 GB); the experts are read from it directly
-(no second copy). For an HTTP API use server.py. See README.md."""
+(no second copy). --model also takes Gemma 4 and Qwen4 MoE, which run fully in memory. For an HTTP API use server.py.
+See README.md."""
 import argparse, sys
 from pathlib import Path
 
@@ -33,8 +34,11 @@ def positive_int(v):
 
 
 def add_engine_args(ap):
-    ap.add_argument("--model", default=REPO, help="Hugging Face repo id or a local model folder")
-    ap.add_argument("--revision", default=REVISION)
+    ap.add_argument("--model", default=REPO,
+                    help="Hugging Face repo id or a local model folder: Raon-1 mini (default), or Gemma 4 or Qwen4 MoE "
+                         "(fully in memory; the expert cache, draft and head options are Raon-1 mini's)")
+    ap.add_argument("--revision", default=None, help=f"default: the pinned revision for Raon-1 mini ({REVISION[:8]}) and the default "
+                                                     f"Gemma 4 and Qwen4 repos, else the latest")
     ap.add_argument("--expert-cache-gb", type=int, choices=CACHE_GB, default=8,
                     help="memory for cached experts in GiB (all experts = 13.5); 8 needs about 14 GB in all")
     ap.add_argument("--cache-split", choices=CACHE_SPLITS, default="plan",

@@ -8,6 +8,11 @@ import numpy as np
 import mlx.core as mx
 
 # ---- package and download ------------------------------------------------------------------------------------------
+NAME = "Raon-1 mini"
+MODEL_ID = "raon-1-mini"
+MODEL_TYPES = ("raon1_mini",)
+OFFLOAD = True  # routed experts on disk with a cache in memory (offload.py)
+SIZE_GB = 18.7
 REPO = "KRAFTON/Raon-1-mini-mlx"
 REVISION = "f4b4a36ab4e72fa29fdad69e08bd27309bf52fcf"  # tested revision
 PATTERNS = ["*.json", "*.jinja", "*.py", "tokenizer*", "model-*.safetensors", "head_*.safetensors", "dflash2/*", "NOTICE",
@@ -27,6 +32,19 @@ TURBO_CACHE_PLANS = {
     10: (112, 112, 112, 112, 96, 96, 96, 96, 96, 80, 96, 96, 80, 92, 96, 96, 96, 80, 96, 80, 80, 96, 96, 96),
 }
 END_OF_TURN = "<|im_end|>\n"  # what the chat template puts after an assistant answer
+
+
+def end_of_turn(tok):
+    return END_OF_TURN
+
+
+def raw_prefix(tok):
+    return ""  # raw completions are sent as given
+
+
+def load(pkg, lazy=True):
+    from mlx_lm import load as mlx_load
+    return mlx_load(pkg, trust_remote_code=True, lazy=lazy)
 
 # ---- expert tensors and the record of one expert --------------------------------------------------------------------
 # a record = gate_up codes (up rows first, then gate) | gate_up scales | down codes | down scales

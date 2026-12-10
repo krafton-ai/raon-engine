@@ -35,6 +35,25 @@ venv/bin/python generate.py --expert-cache-gb 8 --two-stage-head --draft --promp
 
 [CLI options, Python API and OpenAI-compatible server](docs/usage.md)
 
+### Other models
+
+`--model` also takes Gemma 4 and Qwen4 MoE packages (a Hugging Face repo id or a local folder). The family is read from
+the package's `config.json`. These models run fully in memory with their MLX model code: the expert cache, the draft,
+the two-stage head and reasoning effort steering are Raon-1 mini's, and the expert cache options are ignored. Chat
+templates, stop strings and the server work the same way. The previous turn's KV cache is reused only when the template
+renders the earlier answer back as it was generated; templates that drop an empty thinking block from earlier turns
+(Gemma 4 26B-A4B) process the whole conversation again each turn.
+
+| Family | Default package | Download | Model code |
+| --- | --- | --- | --- |
+| Gemma 4 | `mlx-community/gemma-4-26b-a4b-it-4bit` | 15.4 GB | mlx_lm `gemma4` |
+| Qwen4 MoE | `mlx-community/Qwen4-35B-A3B-4bit-text` | 31.3 GB | vendored mlx-lm `qwen4_exp` ([vendor/README.md](vendor/README.md)) |
+
+```bash
+venv/bin/python generate.py --model mlx-community/gemma-4-26b-a4b-it-4bit
+venv/bin/python server.py --model mlx-community/Qwen4-35B-A3B-4bit-text
+```
+
 ### Experimental server batching
 
 ```sh
@@ -138,6 +157,8 @@ and **79.2%**, respectively.
 ## Limitations
 
 - **Text only.** The server defaults to Batch 1. [Experimental batching](docs/usage.md#experimental-batching) is opt-in.
+- **Other models are not optimized yet.** Gemma 4 and Qwen4 MoE use their MLX model code as it is, with plain
+  decoding (no draft).
 - **Not the original model token for token.** Dropping uncached experts trades a small quality risk for speed. What
   is cached depends on earlier requests, so a repeated request on a warm cache can give another answer.
 - **Head and draft after long prompts.** After an 8K-token prompt, `--two-stage-head` and `--draft` can give other

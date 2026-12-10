@@ -1,5 +1,8 @@
 """Engine shared by generate.py and server.py: model download, expert offload, one conversation's KV cache.
 
+The model family comes from the package's config.json (adapters.for_model): Raon-1 mini runs with the expert offload
+and its optional draft and head; Gemma 4 and Qwen4 MoE run fully in memory with their MLX model code.
+
 A request is rendered with the chat template. If the text starts with the text already in the KV cache (the previous
 turn: prompt, answer, end-of-turn marker), only the rest is prefilled; otherwise the cache is rebuilt. The
 linear-attention layers keep a running state that cannot be rewound, so reuse is prefix-only."""
@@ -7,19 +10,21 @@ import json, sys, time
 from contextlib import nullcontext
 from pathlib import Path
 import mlx.core as mx
-from mlx_lm import load
 from mlx_lm.sample_utils import make_sampler
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+import adapters
 from adapters import model as adapter
 from embedding import use_disk_embedding
 from offload import Offload
 
 __version__ = "0.1.0"
-REPO, REVISION, EFFORTS = adapter.REPO, adapter.REVISION, adapter.EFFORTS
+REPO, REVISION, EFFORTS = adapter.REPO, adapter.REVISION, adapter.EFFORTS  # Raon-1 mini, the default model
 CACHE_GB = tuple(sorted(adapter.TURBO_CACHE_PLANS))  # expert cache sizes in GiB
 eval_cache_per_layer = adapter.eval_cache_per_layer
+RAON_ONLY = ("draft", "two_stage_head", "draft_packed_codebooks", "draft_request_consensus", "retired_slot_reads",
+             "metal_greedy_head", "partitioned_head", "sampled_draft_reentry")
 PREFILL_CHUNK = 8192
 PROMPT_CACHE_GB = 0.25  # with --draft: freed MLX buffers kept while a prompt is processed (the package's own cap is 4)
 MAX_TOP_K = 64
@@ -30,14 +35,36 @@ def validate_top_k(top_k):
         raise ValueError(f"top_k must be an integer between 0 and {MAX_TOP_K}")
 
 
-def model_dir(name, revision):
+def model_dir(name, revision, ad=adapter):
     if Path(name).is_dir():
         return str(Path(name).resolve())
     if name.startswith((".", "/", "~")) or name.count("/") != 1:
         raise FileNotFoundError(f"model folder not found: {name}")
     from huggingface_hub import snapshot_download
-    print(f"[model] {name}@{revision[:8]} (downloaded on first use, 18.7 GB)", file=sys.stderr)
-    return snapshot_download(name, revision=revision, allow_patterns=adapter.PATTERNS)
+    size = f", {ad.SIZE_GB} GB" if ad is adapter or name.lower() == ad.REPO.lower() else ""
+    print(f"[model] {name}@{(revision or 'main')[:8]} (downloaded on first use{size})", file=sys.stderr)
+    return snapshot_download(name, revision=revision, allow_patterns=ad.PATTERNS)
+
+
+class Resident:
+    """Stands in for the expert offload when the whole model is in memory: nothing is read from disk."""
+    plain_decode = False
+    beta = None
+
+    def reset_stats(self):
+        pass
+
+    def stats(self):
+        return dict(hit_rate=1.0, n_read=0, dropped=0)
+
+    def complete_plain_token(self):
+        pass
+
+    def finish(self):
+        pass
+
+    def close(self):
+        pass
 
 
 def prefill(model, ids, cache, chunk):
@@ -59,11 +86,22 @@ def prefill_rows(model, rows, cache, chunk):
 
 
 class Engine:
-    def __init__(self, model=REPO, revision=REVISION, expert_cache_gb=8, prefill_chunk=PREFILL_CHUNK,
+    def __init__(self, model=REPO, revision=None, expert_cache_gb=8, prefill_chunk=PREFILL_CHUNK,
                  enable_thinking=False, fill=True, reasoning_effort=None, two_stage_head=False, draft=False,
                  prompt_mode="pool", prompt_cache_gb=PROMPT_CACHE_GB, cache_split="plan", draft_packed_codebooks=None,
                  draft_request_consensus=False, retired_slot_reads=False, metal_greedy_head=False,
                  partitioned_head=None, sampled_draft_reentry=False):
+        self.ad = ad = adapters.for_model(model, revision)
+        if revision is None and (ad is adapter or model.lower() == ad.REPO.lower()):
+            revision = ad.REVISION  # Raon-1 mini (any repo, as before) and the default repos: the pinned revision
+        if not ad.OFFLOAD:
+            given = dict(draft=draft, two_stage_head=two_stage_head, draft_packed_codebooks=draft_packed_codebooks,
+                         draft_request_consensus=draft_request_consensus, retired_slot_reads=retired_slot_reads,
+                         metal_greedy_head=metal_greedy_head, partitioned_head=partitioned_head,
+                         sampled_draft_reentry=sampled_draft_reentry)
+            used = [k for k in RAON_ONLY if given[k] not in (None, False)]
+            if used:
+                raise ValueError(f"{', '.join(used)}: only for {adapter.NAME}, not {ad.NAME}")
         if sampled_draft_reentry and not draft:
             raise ValueError("sampled draft reentry requires draft decoding")
         if draft_request_consensus and draft_packed_codebooks is None:
@@ -82,14 +120,15 @@ class Engine:
                 raise ValueError("packed DFlash2 codebooks require draft decoding")
             if mx.default_device() != mx.gpu:
                 raise ValueError("packed DFlash2 codebooks require the Metal GPU")
-        if expert_cache_gb not in CACHE_GB:
+        if ad.OFFLOAD and expert_cache_gb not in CACHE_GB:
             raise ValueError(f"expert cache size must be one of {', '.join(map(str, CACHE_GB))} GiB, got {expert_cache_gb}")
-        if reasoning_effort is not None and reasoning_effort not in EFFORTS:
-            raise ValueError(f"unknown reasoning effort {reasoning_effort!r}: {', '.join(EFFORTS)}")
+        if reasoning_effort is not None and reasoning_effort not in ad.EFFORTS:
+            raise ValueError(f"unknown reasoning effort {reasoning_effort!r}: {', '.join(ad.EFFORTS)}")
         self.prefill_chunk = prefill_chunk
         self.enable_thinking = enable_thinking
         self.default_effort = self.effort = reasoning_effort  # None: the model's default effort (high)
-        self.pkg = model_dir(model, revision)
+        self.pkg = model_dir(model, revision, ad)
+        self.model_id = ad.MODEL_ID if ad is adapter else Path(model.rstrip("/")).name.lower()
         projection = None
         if metal_greedy_head:
             from adapters.verify_greedy_head import load_projection
@@ -101,14 +140,17 @@ class Engine:
             check_checkpoint(self.pkg)
         mx.set_cache_limit(256 * 2**20)
         t0 = time.perf_counter()
-        self.model, self.tok = load(self.pkg, trust_remote_code=True, lazy=True)
+        self.model, self.tok = ad.load(self.pkg)
         self.G = type(self.model).__init__.__globals__
-        eval_cache_per_layer(self.model)
-        self.disk_embedding = use_disk_embedding(self.model, self.pkg)  # 1.24 GiB less memory, same outputs
-        if (metal_greedy_head or partitioned_head is not None) and not self.disk_embedding:
-            raise ValueError("The Metal greedy head requires disk-backed embeddings")
-        self.off = Offload(self.model, self.pkg, expert_cache_gb, fill=fill, prompt_mode=prompt_mode,
-                           cache_split=cache_split, plain_decode=not draft and self.disk_embedding)
+        ad.eval_cache_per_layer(self.model)
+        if ad.OFFLOAD:
+            self.disk_embedding = use_disk_embedding(self.model, self.pkg)  # 1.24 GiB less memory, same outputs
+            if (metal_greedy_head or partitioned_head is not None) and not self.disk_embedding:
+                raise ValueError("The Metal greedy head requires disk-backed embeddings")
+            self.off = Offload(self.model, self.pkg, expert_cache_gb, fill=fill, prompt_mode=prompt_mode,
+                               cache_split=cache_split, plain_decode=not draft and self.disk_embedding)
+        else:
+            self.disk_embedding, self.off = False, Resident()
         self.two_stage_head, self.gen = two_stage_head, None
         if two_stage_head:  # output head: a 2-bit first stage picks candidates, the exact head scores them
             adapter.enable_two_stage_head(self.G, self.model, self.pkg)
@@ -154,11 +196,18 @@ class Engine:
             use_retired_slot_reads(self.gen, self.off)
         self.eos = set(self.tok.eos_token_ids)
         self._check_effort(reasoning_effort)
-        self.end_ids = self.encode(adapter.END_OF_TURN)
+        self.end_of_turn = ad.end_of_turn(self.tok)
+        self.raw_prefix = ad.raw_prefix(self.tok)  # what a raw completion needs first (Gemma 4: <bos>)
+        self.end_ids = self.encode(self.end_of_turn)
         self.reset()
-        print(f"[Raon Engine {__version__} | load {time.perf_counter() - t0:.1f} s, memory {mx.get_active_memory() / 1e9:.1f} GB, "
-              f"beta {self.off.beta}, expert cache {expert_cache_gb} GiB, prompt mode {prompt_mode}, two-stage head {'on' if two_stage_head else 'off'}, "
-              f"draft {'on' if draft else 'off'}, prefill chunk {prefill_chunk}]", file=sys.stderr)
+        load_s, mem = time.perf_counter() - t0, mx.get_active_memory() / 1e9
+        if ad.OFFLOAD:
+            print(f"[Raon Engine {__version__} | load {load_s:.1f} s, memory {mem:.1f} GB, "
+                  f"beta {self.off.beta}, expert cache {expert_cache_gb} GiB, prompt mode {prompt_mode}, two-stage head {'on' if two_stage_head else 'off'}, "
+                  f"draft {'on' if draft else 'off'}, prefill chunk {prefill_chunk}]", file=sys.stderr)
+        else:
+            print(f"[Raon Engine {__version__} | {ad.NAME} in memory | load {load_s:.1f} s, memory {mem:.1f} GB, "
+                  f"prefill chunk {prefill_chunk}]", file=sys.stderr)
 
     def close(self):
         """Wait for pending expert reads and close the model files."""
@@ -167,13 +216,13 @@ class Engine:
     def reset(self):
         """Forget the conversation (the expert cache stays warm)."""
         self.cache = self.model.make_cache()
-        adapter.set_effort(self.model, self.cache, self.effort)
+        self.ad.set_effort(self.model, self.cache, self.effort)
         self.cache_text, self.cache_tokens = "", 0
 
     def _check_effort(self, effort):
         """Reasoning effort: none (thinking off), low, medium, high, xhigh, max, or None for the model's default.
         A model without effort steering accepts only None and none."""
-        adapter.check_effort(self.model, effort)
+        self.ad.check_effort(self.model, effort)
 
     def set_effort(self, effort):
         """Change the reasoning effort; the conversation's KV cache is rebuilt (an effort belongs to the cache)."""
@@ -204,6 +253,8 @@ class Engine:
     def complete(self, prompt, reasoning_effort=None, **kw):
         """Continue raw text (no chat template), like /v1/completions."""
         self.set_effort(reasoning_effort if reasoning_effort is not None else self.default_effort)
+        if self.raw_prefix and not prompt.startswith(self.raw_prefix):
+            prompt = self.raw_prefix + prompt
         return self.run(prompt, chat=False, **kw)
 
     def run(self, *args, **kw):
@@ -320,7 +371,7 @@ class Engine:
         for _ in range(max_tokens):
             lg = self.model(mx.array([[y]]), cache=self.cache)[0, -1]
             if sampler is None:
-                y = adapter.greedy(self.G, lg)
+                y = self.ad.greedy(self.G, lg)
             else:
                 lp = lg.astype(mx.float32)
                 y = int(sampler((lp - mx.logsumexp(lp, axis=-1, keepdims=True))[None]).item())
@@ -373,7 +424,7 @@ class Engine:
         if tail:
             mx.eval(self.model(mx.array([tail]), cache=self.cache))
         self.off.finish()
-        self.cache_text = text + full + (adapter.END_OF_TURN if chat else "")
+        self.cache_text = text + full + (self.end_of_turn if chat else "")
         self.cache_tokens = n_reused + len(new) + len(out) + (len(self.end_ids) if chat else 0)
         st = self.off.stats()
         return dict(text=answer, finish_reason=finish, prompt_tokens=n_reused + len(new),

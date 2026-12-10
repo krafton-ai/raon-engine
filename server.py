@@ -1,4 +1,4 @@
-"""OpenAI-compatible HTTP server for Raon-1 mini with expert offload.
+"""OpenAI-compatible HTTP server for Raon-1 mini with expert offload, or Gemma 4 / Qwen4 MoE in memory (one request at a time).
 
   python server.py --expert-cache-gb 8 --port 8080
   curl http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' \\
@@ -40,10 +40,11 @@ if __name__ == "__main__":
         _tune_metal_submission()
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from engine import EFFORTS, validate_top_k
+from engine import validate_top_k
 from generate import add_engine_args, engine_from, positive_int
 
-MODEL_ID = "raon-1-mini"
+MODEL_ID = "raon-1-mini"  # replaced by the loaded model's id
+EFFORTS = ()  # the loaded model's reasoning efforts
 
 
 class Cancelled(Exception):
@@ -323,6 +324,8 @@ def main():
     worker.ready.wait()
     if worker.load_error:
         sys.exit(f"load failed: {worker.load_error}")
+    global MODEL_ID, EFFORTS
+    MODEL_ID, EFFORTS = worker.eng.model_id, worker.eng.ad.EFFORTS
     try:
         srv = ThreadingHTTPServer((a.host, a.port), make_handler(worker, a.max_tokens))
     except OSError as e:
