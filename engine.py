@@ -122,6 +122,12 @@ def prefill_rows(model, rows, cache, chunk, spec=None):
         mx.eval([c.state for c in cache], spec.feed() if spec else [])
 
 
+def effort_error(effort, efforts):
+    """The message for a reasoning effort the loaded model does not take."""
+    return (f"unknown reasoning effort {effort!r}; this model accepts: {', '.join(efforts)}"
+            + (" (thinking off)" if tuple(efforts) == ("none",) else ""))
+
+
 class Engine:
     """expert_cache_gb: memory of the expert cache in GiB. Raon-1 mini: 4 to 10 (default 8). Gemma 4 26B-A4B and Qwen4
     MoE: None (default) runs them fully in memory; a size from top_k experts per layer up to all experts turns the
@@ -170,7 +176,7 @@ class Engine:
         if metal_greedy_head and partitioned_head is not None:
             raise ValueError("Select one Metal output head")
         if (metal_greedy_head or partitioned_head is not None) and not draft:
-            raise ValueError("The Metal greedy head requires draft decoding")
+            raise ValueError(f"the {'Metal greedy head' if metal_greedy_head else 'partitioned head'} requires draft decoding")
         if retired_slot_reads and not draft:
             raise ValueError("early expert reads require draft decoding")
         if ((draft_request_consensus or retired_slot_reads)
@@ -179,13 +185,14 @@ class Engine:
         if draft_packed_codebooks is not None:
             if not draft:
                 raise ValueError("packed DFlash2 codebooks require draft decoding")
+            if not (Path(draft_packed_codebooks) / "verification.json").is_file():
+                raise ValueError(f"packed DFlash2 codebooks not found (no verification.json): {draft_packed_codebooks}")
             if mx.default_device() != mx.gpu:
                 raise ValueError("packed DFlash2 codebooks require the Metal GPU")
         if ad.OFFLOAD and expert_cache_gb not in CACHE_GB:
             raise ValueError(f"expert cache size must be one of {', '.join(map(str, CACHE_GB))} GiB, got {expert_cache_gb}")
         if reasoning_effort is not None and reasoning_effort not in ad.EFFORTS:
-            raise ValueError(f"unknown reasoning effort {reasoning_effort!r}; this model accepts: "
-                             f"{', '.join(ad.EFFORTS)}" + (" (thinking off)" if ad.EFFORTS == ("none",) else ""))
+            raise ValueError(effort_error(reasoning_effort, ad.EFFORTS))
         self.prefill_chunk = prefill_chunk
         self.enable_thinking = enable_thinking
         self.default_effort = self.effort = reasoning_effort  # None: the model's default effort (high)

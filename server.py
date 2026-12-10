@@ -65,7 +65,7 @@ if __name__ == "__main__":
         _tune_metal_submission()
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from engine import validate_top_k
+from engine import effort_error, validate_top_k
 from generate import add_engine_args, engine_from, positive_int
 
 MODEL_ID = "raon-1-mini"  # replaced by the loaded model's id
@@ -251,7 +251,7 @@ def make_handler(worker, default_max_tokens):
                 effort = req.get("reasoning_effort") or (req.get("chat_template_kwargs") or {}).get("reasoning_effort")
                 if effort is not None:
                     if effort not in EFFORTS:
-                        raise ValueError(f"reasoning_effort must be one of {', '.join(EFFORTS)}")
+                        raise ValueError(effort_error(effort, EFFORTS))
                     gen["reasoning_effort"] = effort
                 thinking = (req.get("chat_template_kwargs") or {}).get("enable_thinking")
                 if thinking is not None:
