@@ -40,9 +40,11 @@ venv/bin/python generate.py --expert-cache-gb 8 --two-stage-head --draft --promp
 `--model` also takes Gemma 4 and Qwen4 MoE packages (a Hugging Face repo id or a local folder). The family is read from
 the package's `config.json`. These models run fully in memory with their MLX model code: the expert cache, the draft,
 the two-stage head and reasoning effort steering are Raon-1 mini's, and the expert cache options are ignored. Chat
-templates, stop strings and the server work the same way. The previous turn's KV cache is reused only when the template
-renders the earlier answer back as it was generated; templates that drop an empty thinking block from earlier turns
-(Gemma 4 26B-A4B) process the whole conversation again each turn.
+templates, stop strings and the server work the same way. The next chat turn reuses the previous turn's KV cache. When
+the template renders an earlier answer differently from how it was generated (Gemma 4 26B-A4B drops the empty thinking
+block it puts after the generation prompt), the cache is cut back to the longest common token prefix and only the rest
+is processed. A cache with recurrent state (Qwen4 MoE, Raon-1 mini) or a sliding window that has already wrapped
+(Gemma 4 past 1,024 tokens) cannot be cut back, so those turns process the whole conversation again.
 
 | Family | Default package | Download | Model code |
 | --- | --- | --- | --- |

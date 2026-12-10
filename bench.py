@@ -200,7 +200,8 @@ def main():
     if a.one:
         return one(a)
     import engine
-    pkg = engine.model_dir(a.model or engine.REPO, engine.REVISION)
+    model = a.model or engine.REPO
+    pkg = engine.model_dir(model, engine.REVISION if model.lower() == engine.REPO.lower() else None)
     expert_files = sorted(str(p) for p in Path(pkg).glob("model-*.safetensors"))
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)

@@ -10,6 +10,7 @@ import json, sys, time
 from contextlib import nullcontext
 from pathlib import Path
 import mlx.core as mx
+from mlx_lm.models.cache import can_trim_prompt_cache, trim_prompt_cache
 from mlx_lm.sample_utils import make_sampler
 
 HERE = Path(__file__).resolve().parent
@@ -217,7 +218,7 @@ class Engine:
         """Forget the conversation (the expert cache stays warm)."""
         self.cache = self.model.make_cache()
         self.ad.set_effort(self.model, self.cache, self.effort)
-        self.cache_text, self.cache_tokens = "", 0
+        self.cache_text, self.cache_tokens, self.cache_ids = "", 0, []
 
     def _check_effort(self, effort):
         """Reasoning effort: none (thinking off), low, medium, high, xhigh, max, or None for the model's default.
@@ -278,9 +279,10 @@ class Engine:
         mx.reset_peak_memory()
         if self.gen is not None:
             return self._run_draft(text, max_tokens, temperature, top_p, stop, on_text, top_k=top_k)
-        if not (self.cache_text and text.startswith(self.cache_text)):
-            self.reset()
-        new = self.encode(text[len(self.cache_text):])
+        if self.cache_text and text.startswith(self.cache_text):
+            new = self.encode(text[len(self.cache_text):])
+        else:
+            new = self._trim_to_common(text)
         if not new:  # nothing new (same text again): rebuild so there is a token to start from
             self.reset()
             new = self.encode(text)
@@ -362,6 +364,24 @@ class Engine:
         for row, result in finished:
             on_done(row, result)
 
+    def _trim_to_common(self, text):
+        """The text does not extend the cached one (e.g. a chat template that renders an earlier answer differently
+        from how it was generated): keep the KV of the longest common token prefix when the cache can be cut back,
+        otherwise start over. Returns the ids still to feed."""
+        ids = self.encode(text)
+        n = 0
+        if self.cache_ids and can_trim_prompt_cache(self.cache):
+            lim = min(len(ids) - 1, len(self.cache_ids))
+            while n < lim and ids[n] == self.cache_ids[n]:
+                n += 1
+        drop = len(self.cache_ids) - n
+        if n == 0 or trim_prompt_cache(self.cache, drop) != drop:
+            self.reset()
+            return ids
+        self.cache_ids = self.cache_ids[:n]
+        self.cache_text, self.cache_tokens = "", n
+        return ids[n:]
+
     def _tokens(self, first, max_tokens, temperature, top_p, *, top_k=0):
         """The decode loop on the conversation's KV cache: yields token ids, starting by feeding `first`."""
         sampler = None if temperature <= 0 else make_sampler(
@@ -425,7 +445,8 @@ class Engine:
             mx.eval(self.model(mx.array([tail]), cache=self.cache))
         self.off.finish()
         self.cache_text = text + full + (self.end_of_turn if chat else "")
-        self.cache_tokens = n_reused + len(new) + len(out) + (len(self.end_ids) if chat else 0)
+        self.cache_ids = self.cache_ids[:n_reused] + new + out + (self.end_ids if chat else [])
+        self.cache_tokens = len(self.cache_ids)
         st = self.off.stats()
         return dict(text=answer, finish_reason=finish, prompt_tokens=n_reused + len(new),
                     reused_tokens=n_reused, prefilled_tokens=len(new), completion_tokens=len(out),
