@@ -198,6 +198,12 @@ Set `--decode-concurrency 1` for sequential decoding. The server also accepts `-
 - Gemma 4 and Qwen4 MoE: plain decoding submits the next token's step before reading the current token (same tokens
   and logits; off for Qwen4 MoE with its embedding tables on disk, on with `--resident-tables`). `RAON_PLAIN_PIPELINE=0`
   turns it off.
+- Raon-1 mini, opt-in: `RAON_GPU_EMBEDDING=1` loads the token embedding (1.24 GiB, the same bytes as on disk) into GPU
+  memory once. With it, `RAON_PLAIN_PIPELINE=1` lets plain decoding without `--draft` submit the next token's step
+  before reading the current token (M4 Max, 8 GiB cache, 512 tokens: greedy +6.18 tok/s, 95% CI [+5.79, +6.50];
+  temperature 0.6 +5.45 tok/s, [+5.27, +6.21]). The tokens of one request are the same as without it. In a chat, the
+  token fed ahead of an end of sequence takes the one-row path instead of the end-of-turn prompt call, so later turns
+  can differ slightly.
 
 ### Compressed DFlash2 codebooks
 

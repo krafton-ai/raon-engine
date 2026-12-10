@@ -2,12 +2,12 @@
 
 **Run models fast on Apple silicon with less memory.**
 
-Raon Engine currently supports Raon-1 mini. It keeps expert weights on SSD, caches the ones it needs most,
-and reads missing experts in the background during generation.
+Raon Engine supports Raon-1 mini, Gemma 4 26B-A4B and Qwen4 35B-A3B. It keeps expert weights on SSD, caches the
+ones it needs most, and reads missing experts in the background during generation.
 
 ![license: MIT](https://img.shields.io/badge/license-MIT-blue) ![platform: Apple silicon](https://img.shields.io/badge/platform-Apple%20silicon%20macOS-lightgrey) ![python: 3.13](https://img.shields.io/badge/python-3.13-blue) ![MLX](https://img.shields.io/badge/MLX-0.32.4-orange)
 
-[Quick start](#quick-start) · [Choosing the cache size](#choosing-the-cache-size) · [Speed by Mac](#speed) · [Quality](#quality) · [Usage](docs/usage.md)
+[Supported models](#supported-models) · [Quick start](#quick-start) · [Choosing the cache size](#choosing-the-cache-size) · [Speed by Mac](#speed) · [Quality](#quality) · [Usage](docs/usage.md)
 
 **On M4 Max, Raon Engine measured 307.3 tok/s on structured prompts and 132.1 tok/s on general prompts
 at 14.01 GB peak process footprint, using an 8 GiB expert cache, the 2-bit output head and DFlash2.**
@@ -16,6 +16,17 @@ In the Q4_K_M cache-quality evaluation, the 8 GiB score minus the all-expert ref
 GSM8K and **−2.1 points** on LiveCodeBench v6.
 [Speed benchmark](#m4-max-deployment-comparison) ·
 [Quality benchmarks](docs/quality-benchmarks.md)
+
+## Supported models
+
+| Model | Package (`--model`) | Download | Experts on SSD | Speculative decoding (`--draft`) | 2-bit output head |
+|---|---|---:|---|---|---|
+| Raon-1 mini | `KRAFTON/Raon-1-mini-mlx` (default) | 18.7 GB | always, 4–10 GiB cache | DFlash2, greedy and sampled | yes |
+| Gemma 4 26B-A4B | `mlx-community/gemma-4-26b-a4b-it-4bit` | 15.4 GB | optional (`--expert-cache-gb`) | z-lab DFlash, greedy | — |
+| Qwen4 35B-A3B | `mlx-community/Qwen4-35B-A3B-4bit-text` | 31.3 GB | optional (`--expert-cache-gb`) | RadixArk DFlash2, greedy | — |
+
+Decode speed on general prompts, M4 Max, 8 GiB expert cache with `--draft`: Raon-1 mini 136.7 tok/s (with the 2-bit
+head), Gemma 4 26B-A4B 136.9 tok/s, Qwen4 35B-A3B 97.2 tok/s. Details for Gemma 4 and Qwen4: [Other models](#other-models).
 
 ## Quick start
 
