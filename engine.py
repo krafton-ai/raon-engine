@@ -184,7 +184,8 @@ class Engine:
         if ad.OFFLOAD and expert_cache_gb not in CACHE_GB:
             raise ValueError(f"expert cache size must be one of {', '.join(map(str, CACHE_GB))} GiB, got {expert_cache_gb}")
         if reasoning_effort is not None and reasoning_effort not in ad.EFFORTS:
-            raise ValueError(f"unknown reasoning effort {reasoning_effort!r}: {', '.join(ad.EFFORTS)}")
+            raise ValueError(f"unknown reasoning effort {reasoning_effort!r}; this model accepts: "
+                             f"{', '.join(ad.EFFORTS)}" + (" (thinking off)" if ad.EFFORTS == ("none",) else ""))
         self.prefill_chunk = prefill_chunk
         self.enable_thinking = enable_thinking
         self.default_effort = self.effort = reasoning_effort  # None: the model's default effort (high)

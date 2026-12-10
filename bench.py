@@ -303,14 +303,30 @@ def one(a):
               flush=True)
 
 
+ENGINE_FLAGS = ("draft", "even", "tables", "think", "nopipe")  # Gemma 4 / Qwen4 MoE run flags
+
+
+def check_engine_run(run):
+    """Reject a malformed Gemma 4 / Qwen4 MoE run before any process starts."""
+    mode, *flags = run.split(":")
+    if mode not in ("turbo", "resident") or (mode == "turbo" and not flags):
+        raise SystemExit(f"unknown run {run!r}: turbo:GiB[:flags] or resident[:flags]")
+    if mode == "turbo":
+        try:
+            float(flags.pop(0))
+        except ValueError:
+            raise SystemExit(f"unknown run {run!r}: turbo:GiB[:flags] or resident[:flags]")
+    if set(flags) - set(ENGINE_FLAGS):
+        raise SystemExit(f"unknown flags {sorted(set(flags) - set(ENGINE_FLAGS))} in run {run!r} for this model: "
+                         f"{', '.join(ENGINE_FLAGS)}")
+
+
 def one_engine(a, mode, flags):
     """Gemma 4 / Qwen4 MoE: one setting in this process through the engine, as generate.py and server.py run it."""
+    check_engine_run(a.one)
     import mlx.core as mx
     from engine import Engine
-    known = ("draft", "even", "tables", "think", "nopipe")
     gb = float(flags.pop(0)) if mode == "turbo" else None
-    if set(flags) - set(known):
-        raise SystemExit(f"unknown flags {sorted(set(flags) - set(known))} for this model: {', '.join(known)}")
     if "nopipe" in flags:
         os.environ["RAON_PLAIN_PIPELINE"] = "0"
     t0 = time.perf_counter()
@@ -355,9 +371,11 @@ def one_engine(a, mode, flags):
 def main_engine(a, ad, pkg):
     """Gemma 4 / Qwen4 MoE: every setting of --runs, --repeat times, each in a fresh process."""
     files = sorted(os.path.realpath(p) for p in Path(pkg).glob("*.safetensors"))
+    runs = a.runs.split(",")
+    for run in runs:
+        check_engine_run(run)
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
-    runs = a.runs.split(",")
     info = dict(machine=machine(), started=time.strftime("%Y-%m-%d %H:%M:%S %z"), model=a.model, package=pkg,
                 runs=runs, repeat=a.repeat, prompts=a.prompts, max_new=a.max_new, long=a.long, long_reps=a.long_reps,
                 prefill_chunk=a.prefill_chunk, env={k: v for k, v in os.environ.items() if k.startswith(("RAON_", "MLX_"))})
@@ -399,6 +417,9 @@ def main_engine(a, ad, pkg):
     info["ended"] = time.strftime("%Y-%m-%d %H:%M:%S %z")
     info["ssd_read_bytes"] = rec_bytes
     summarize_engine(info, raw, out, ad.NAME)
+    failed = sorted({f"{r['run']} (repeat {r['repeat']})" for r in raw if r["exit_code"] != 0})
+    if failed:
+        raise SystemExit(f"failed runs: {', '.join(failed)}; errors in {out / 'summary.json'}")
 
 
 def summarize_engine(info, raw, out, name):
@@ -627,6 +648,9 @@ def main():
         lines += ["", "SSD random 4.7 MB reads: " + ", ".join(f"{x['threads']} threads {x['GBps']} GB/s" for x in info["ssd"])]
     (out / "summary.md").write_text("\n".join(lines) + "\n")
     print("\n".join(lines))
+    failed = [s["run"] for s in summary if s["exit_code"] != 0 or not s["ok"]]
+    if failed:
+        raise SystemExit(f"failed runs: {', '.join(failed)}; errors in {out / 'summary.json'}")
 
 
 if __name__ == "__main__":
