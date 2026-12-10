@@ -37,8 +37,8 @@ def positive_int(v):
 def add_engine_args(ap):
     ap.add_argument("--model", default=REPO,
                     help="Hugging Face repo id or a local model folder: Raon-1 mini (default), or Gemma 4 or Qwen4 MoE "
-                         "(fully in memory unless --expert-cache-gb is given; the draft and head options are Raon-1 "
-                         "mini's)")
+                         "(fully in memory unless --expert-cache-gb is given; the head options are Raon-1 mini's, --draft "
+                         "uses a public draft for these)")
     ap.add_argument("--revision", default=None, help=f"default: the pinned revision for Raon-1 mini ({REVISION[:8]}) and the default "
                                                      f"Gemma 4 and Qwen4 repos, else the latest")
     ap.add_argument("--expert-cache-gb", type=nonneg(float), default=None,
@@ -66,7 +66,9 @@ def add_engine_args(ap):
                     help="with --draft: freed MLX buffers kept while a prompt is processed (more = slightly faster long "
                          "prompts, more memory; the model package's own cap is 4)")
     ap.add_argument("--draft", action="store_true",
-                    help="speculative decoding with the model's DFlash2 draft (each request processes its whole prompt)")
+                    help="speculative decoding: Raon-1 mini with its DFlash2 draft (each request processes its whole prompt); Gemma 4 "
+                         "26B-A4B with z-lab's DFlash draft and Qwen4 35B-A3B with RadixArk's DFlash2 draft, greedy "
+                         "requests only (downloaded on first use)")
     ap.add_argument("--draft-packed-codebooks", metavar="DIRECTORY",
                     help="use lossless compressed DFlash2 weights with --draft")
     ap.add_argument("--sampled-draft-reentry", action="store_true",

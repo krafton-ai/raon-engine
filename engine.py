@@ -21,6 +21,7 @@ import adapters
 from adapters import model as adapter
 from embedding import use_disk_embedding
 from offload import Offload
+import specdec
 
 __version__ = "0.1.0"
 REPO, REVISION, EFFORTS = adapter.REPO, adapter.REVISION, adapter.EFFORTS  # Raon-1 mini, the default model
@@ -76,8 +77,11 @@ def undo_step(marks):
 
 class Resident:
     """Stands in for the expert offload when the whole model is in memory: nothing is read from disk."""
-    plain_decode = plain_pipeline = defer_slot_write_fence = False
+    plain_decode = plain_pipeline = defer_slot_write_fence = verifying = False
     beta = None
+
+    def keep_rows(self, n):
+        pass
 
     def reset_stats(self):
         pass
@@ -98,22 +102,24 @@ class Resident:
         pass
 
 
-def prefill(model, ids, cache, chunk):
+def prefill(model, ids, cache, chunk, spec=None):
     """Prompt in pieces of `chunk` tokens. Each piece reads the experts it uses again, so small pieces are slower
     and save little memory. Only the caches are evaluated: the prompt's logits are never computed. A last piece of
-    one token is joined to the one before (a one-token call would take the decode path)."""
-    prefill_rows(model, [ids], cache, chunk)
+    one token is joined to the one before (a one-token call would take the decode path). spec: the speculative
+    decoder whose draft reads the pieces' hidden states."""
+    prefill_rows(model, [ids], cache, chunk, spec)
 
 
-def prefill_rows(model, rows, cache, chunk):
+def prefill_rows(model, rows, cache, chunk, spec=None):
     length = len(rows[0])
     step = chunk if chunk and chunk > 0 else length
     starts = list(range(0, length, step))
     if len(starts) > 1 and length - starts[-1] == 1:
         starts.pop()
     for i, j in zip(starts, starts[1:] + [length]):
-        model(mx.array([row[i:j] for row in rows]), cache=cache)
-        mx.eval([c.state for c in cache])
+        with spec.capture() if spec else nullcontext():
+            model(mx.array([row[i:j] for row in rows]), cache=cache)
+        mx.eval([c.state for c in cache], spec.feed() if spec else [])
 
 
 class Engine:
@@ -147,7 +153,8 @@ class Engine:
         if revision is None and (ad is adapter or model.lower() == ad.REPO.lower()):
             revision = ad.REVISION  # Raon-1 mini (any repo, as before) and the default repos: the pinned revision
         if not ad.OFFLOAD:
-            given = dict(draft=draft, two_stage_head=two_stage_head, draft_packed_codebooks=draft_packed_codebooks,
+            given = dict(draft=draft if not hasattr(ad, "draft_hooks") else False,
+                         two_stage_head=two_stage_head, draft_packed_codebooks=draft_packed_codebooks,
                          draft_request_consensus=draft_request_consensus, retired_slot_reads=retired_slot_reads,
                          metal_greedy_head=metal_greedy_head, partitioned_head=partitioned_head,
                          sampled_draft_reentry=sampled_draft_reentry)
@@ -212,14 +219,17 @@ class Engine:
                                cache_split=cache_split, ad=ad)
         else:
             self.disk_embedding, self.off = False, Resident()
-        self.two_stage_head, self.gen = two_stage_head, None
+        self.two_stage_head, self.gen, self.spec = two_stage_head, None, None
+        if draft and not ad.OFFLOAD:  # a public draft: True = the family's default, or a repo id / folder
+            name, rev = (ad.DRAFT_REPO, ad.DRAFT_REVISION) if draft is True else (draft, None)
+            self.spec = specdec.Speculator(self.model, ad, model_dir(name, rev, ad))
         if two_stage_head:  # output head: a 2-bit first stage picks candidates, the exact head scores them
             adapter.enable_two_stage_head(self.G, self.model, self.pkg)
             if not draft:
                 from adapters.two_stage_head_selection import use_bf16_two_stage_selection
 
                 use_bf16_two_stage_selection(self.G, self.model, legacy_only=True)
-        if draft:  # speculative decoding with the model's draft; a small prompt_cache_gb keeps the process smaller
+        if draft and ad.OFFLOAD:  # Raon-1 mini: its DFlash2 draft; a small prompt_cache_gb keeps the process smaller
             try:
                 self.gen = adapter.draft_generator(
                     self.G, self.model, self.pkg, offload=True, prompt_cache_gb=prompt_cache_gb,
@@ -277,6 +287,11 @@ class Engine:
         else:
             print(f"[Raon Engine {__version__} | {ad.NAME} in memory | load {load_s:.1f} s, memory {mem:.1f} GB, "
                   f"prefill chunk {prefill_chunk}]", file=sys.stderr)
+        if self.spec is not None:
+            d = self.spec.draft
+            print(f"[draft {'DFlash2' if d.dflash2 else 'DFlash'}, block {d.block}, {self.spec.k} checked per call, "
+                  f"target layers {list(d.layer_ids)}, "
+                  f"greedy requests only]", file=sys.stderr)
 
     def close(self):
         """Wait for pending expert reads and close the model files."""
@@ -367,16 +382,19 @@ class Engine:
             self.reset()
             new, k = self._split_ids(text, 0, snapshot_at)
         n_reused = self.cache_tokens
+        spec = self.spec if temperature <= 0 else None  # a sampled request decodes plainly
+        if spec is not None:
+            spec.sync(n_reused)
         try:
             t = time.perf_counter()
             if k is not None and k < len(new) and self._wants_snapshot(len(new) + max_tokens):
                 if k:
-                    prefill(self.model, new[:k], self.cache, self.prefill_chunk)
+                    prefill(self.model, new[:k], self.cache, self.prefill_chunk, spec)
                 self.snap = (text[:snapshot_at], self.cache_ids[:n_reused] + new[:k], copy.deepcopy(self.cache))
                 if len(new) - 1 > k:
-                    prefill(self.model, new[k:-1], self.cache, self.prefill_chunk)
+                    prefill(self.model, new[k:-1], self.cache, self.prefill_chunk, spec)
             elif len(new) > 1:
-                prefill(self.model, new[:-1], self.cache, self.prefill_chunk)
+                prefill(self.model, new[:-1], self.cache, self.prefill_chunk, spec)
             t_pre = time.perf_counter() - t
             return self._decode(text, chat, new, n_reused, t_pre, max_tokens, temperature, top_p, stop, on_text,
                                 top_k=top_k)
@@ -497,6 +515,10 @@ class Engine:
             temp=temperature, top_p=top_p if top_p < 1 else 0.0, top_k=top_k,
         )
         self._fed_ahead = None
+        self._spec_rounds = None
+        if self.spec is not None and sampler is None:
+            yield from self._tokens_spec(first, max_tokens)
+            return
         if self._pipeline_ok():
             yield from self._tokens_pipelined(first, max_tokens, sampler)
             return
@@ -519,6 +541,53 @@ class Engine:
         if self.ad.OFFLOAD:
             return False
         return os.environ.get("RAON_PLAIN_PIPELINE") != "0" and not self.disk_embedding
+
+    def _tokens_spec(self, first, max_tokens):
+        """Greedy decoding with the public draft (specdec.py): a round proposes up to block - 1 tokens after the
+        newest one and verifies them with one call of all the rows; the target's own tokens are yielded up to and
+        including the first one that differs from a proposal. After the consumer has taken what it wants of a round,
+        the rows after the last yielded token leave the KV cache, the recurrent states, the expert cache's
+        accounting and the draft's context, so the caches end as after the plain loop: every yielded token but the
+        last is in the cache."""
+        sp, off = self.spec, self.off
+        y, n = first, 0
+        self._spec_rounds = 0
+        while n < max_tokens:
+            k = min(sp.k, max_tokens - n - 1)
+            if k:
+                prop = sp.draft.propose(y, sp.draft.block - 1, sp.embed, sp.head)[:k]
+                ids = mx.concatenate([mx.array([y]), prop.astype(mx.int32)])[None]
+            else:
+                ids = mx.array([[y]])
+            states = self.ad.RecurrentRows(self.model, self.cache) if hasattr(self.ad, "RecurrentRows") else None
+            off.verifying = True
+            try:
+                with sp.capture(), states or nullcontext():
+                    tgt = mx.argmax(self.model(ids, cache=self.cache)[0], axis=-1)
+            finally:
+                off.verifying = False
+            feats = sp.taps.take()
+            mx.async_eval(tgt, feats)
+            rows = ids[0].tolist()
+            tgt = tgt.tolist()
+            acc = 0
+            while acc < k and rows[acc + 1] == tgt[acc]:
+                acc += 1
+            self._spec_rounds += 1
+            given = 0
+            try:
+                for t in tgt[:acc + 1]:
+                    given += 1
+                    n += 1
+                    yield t
+            finally:  # also when the consumer stops: keep the rows of the yielded tokens' inputs
+                if given < len(rows):
+                    specdec.keep_rows(self.cache, len(rows) - given)
+                    if states is not None:
+                        states.keep(given, rows[:given])
+                    off.keep_rows(given)
+                sp.draft.add_context(feats[:given])
+            y = tgt[acc]
 
     def _tokens_pipelined(self, first, max_tokens, sampler):
         """Same tokens as the plain loop, one step ahead: token t+1 is built and submitted from token t's pending id
@@ -617,7 +686,11 @@ class Engine:
                 stale = True  # e.g. end of sequence outside a chat: the next request rebuilds the cache
             self._fed_ahead = None
         if tail:
-            mx.eval(self.model(mx.array([tail]), cache=self.cache))
+            spec = self.spec if self._spec_rounds is not None else None  # the draft has read up to here
+            with spec.capture() if spec else nullcontext():
+                mx.eval(self.model(mx.array([tail]), cache=self.cache))
+            if spec:
+                mx.eval(spec.feed())
         self.off.finish()
         self.cache_text = text + full + (self.end_of_turn if chat else "")
         self.cache_ids = self.cache_ids[:n_reused] + new + out + (self.end_ids if chat else [])
@@ -625,12 +698,16 @@ class Engine:
         if stale:
             self.cache_text, self.cache_ids = "", []
         st = self.off.stats()
-        return dict(text=answer, finish_reason=finish, prompt_tokens=n_reused + len(new),
-                    reused_tokens=n_reused, prefilled_tokens=len(new), completion_tokens=len(out),
-                    prefill_s=round(t_pre, 3), decode_tok_s=round(len(out) / max(dt, 1e-9), 1),
-                    hit_rate=round(st["hit_rate"], 3), disk_reads_per_token=round(st["n_read"] / max(len(out), 1), 1),
-                    skipped_per_token=round(st["dropped"] / max(len(out), 1), 1),
-                    peak_gb=round(mx.get_peak_memory() / 1e9, 2))
+        res = dict(text=answer, finish_reason=finish, prompt_tokens=n_reused + len(new),
+                   reused_tokens=n_reused, prefilled_tokens=len(new), completion_tokens=len(out),
+                   prefill_s=round(t_pre, 3), decode_tok_s=round(len(out) / max(dt, 1e-9), 1),
+                   hit_rate=round(st["hit_rate"], 3), disk_reads_per_token=round(st["n_read"] / max(len(out), 1), 1),
+                   skipped_per_token=round(st["dropped"] / max(len(out), 1), 1),
+                   peak_gb=round(mx.get_peak_memory() / 1e9, 2))
+        if self._spec_rounds is not None:  # tokens per verify call (with the end-of-sequence token, if any)
+            res["draft_rounds"] = self._spec_rounds
+            res["accepted_length"] = round((len(out) + (finish == "stop" and cut is None)) / max(self._spec_rounds, 1), 2)
+        return res
 
     def _run_draft(self, text, max_tokens, temperature, top_p, stop, on_text, *, top_k=0):
         """Speculative decoding with the DFlash2 draft. The generator keeps its own KV cache, so every request

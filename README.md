@@ -55,8 +55,23 @@ reads it, so the GPU does not wait for Python between tokens. The tokens and log
 built ahead of a stop is undone, so the caches end as without it. Measured decode gain (M4 Max, not an exclusive
 speed test): Gemma 4 26B-A4B in memory 109 → 128 tok/s, with an 8 GiB expert cache 114 → 121; Qwen4 35B-A3B in
 memory 68 → 75, with an 8 GiB expert cache and `--resident-tables` 68 → 70. With the tables on disk it is off (no
-gain measured: the step waits for the token there anyway). `RAON_PLAIN_PIPELINE=0` turns it off. The draft, the two-stage head and reasoning effort
-steering are Raon-1 mini's. Chat templates, stop strings and the server work the same way. The next chat turn reuses the previous turn's KV cache. When
+gain measured: the step waits for the token there anyway). `RAON_PLAIN_PIPELINE=0` turns it off.
+
+`--draft` uses a public draft for these models, downloaded on first use at a pinned revision: z-lab's DFlash draft for
+Gemma 4 26B-A4B (`z-lab/gemma-4-26B-A4B-it-DFlash`) and RadixArk's DFlash2 draft for Qwen4 35B-A3B
+(`RadixArk/Qwen4-35B-A3B-Dflash2`); their linear layers are quantized to 4 bits at load (a bfloat16 draft accepted no
+more tokens). The draft reads the hidden states of a few of the model's layers and proposes a block of tokens; the
+model checks the first 4 (Gemma 4) or 7 (Qwen4) of them in one call and keeps its own tokens up to the first
+mismatch. Greedy requests only: a sampled request decodes plainly. The rows after the kept ones are taken back out
+exactly: the KV caches are cut (a sliding window's arrays too), Qwen4's recurrent states are recomputed for the kept
+rows from the state before the call, its n-gram cache is rebuilt from the kept token ids, and the expert cache
+accounts only the kept rows' experts (the logits and caches after a call do not depend on the rejected rows). A call
+of several rows rounds differently in bfloat16 than one-row calls, so the answer can differ from plain decoding where
+the top two logits are close (in float32 the two agree to 0.007). With the expert cache, all rows of a call use the
+cache as it was at the call's start. Measured decode (M4 Max, 8 prompts × 128 tokens twice, draft on − off, not an
+exclusive speed test): Gemma 4 26B-A4B in memory 128 → 148 tok/s (3.8 tokens per call), with an 8 GiB expert cache
+121 → 149; Qwen4 35B-A3B in memory 75 → 130 (4.6 tokens per call), with an 8 GiB expert cache and the tables on disk
+69 → 131. The draft adds 0.3–0.5 GB. The two-stage head and reasoning effort steering are Raon-1 mini's. Chat templates, stop strings and the server work the same way. The next chat turn reuses the previous turn's KV cache. When
 the template renders an earlier answer differently from how it was generated (Gemma 4 26B-A4B drops the empty thinking
 block it puts after the generation prompt; thinking text is dropped from earlier turns), the cache is cut back to the
 longest common token prefix and only the rest is processed. A cache that cannot be cut back (Qwen4 MoE's recurrent
@@ -178,13 +193,15 @@ and **79.2%**, respectively.
 ## Limitations
 
 - **Text only.** The server defaults to Batch 1. [Experimental batching](docs/usage.md#experimental-batching) is opt-in.
-- **Other models are not optimized yet.** Gemma 4 and Qwen4 MoE use their MLX model code as it is, with plain
-  decoding (no draft). Their expert cache has no per-layer plans and an uncalibrated cache bonus.
+- **Other models are not optimized yet.** Gemma 4 and Qwen4 MoE use their MLX model code as it is; `--draft` uses
+  public drafts as published (greedy requests only). Their expert cache has no per-layer plans and an uncalibrated
+  cache bonus.
 - **Not the original model token for token.** Dropping uncached experts trades a small quality risk for speed. What
   is cached depends on earlier requests, so a repeated request on a warm cache can give another answer.
 - **Head and draft after long prompts.** After an 8K-token prompt, `--two-stage-head` and `--draft` can give other
   tokens than plain decoding, also with the whole model in memory. Long contexts often have near-ties between the top
-  two logits, and the 2-bit stage or the draft's checking kernels can break them the other way.
+  two logits, and the 2-bit stage or the draft's checking kernels can break them the other way. Gemma 4 and Qwen4
+  MoE with `--draft` can differ from plain decoding at such near-ties at any length (see Other models).
 - **SSD speed matters.** Small caches and long prompts read more from the SSD.
 - **A one-token call takes the decode path.** A new chat turn that adds a single token is processed with the decode
   rules.

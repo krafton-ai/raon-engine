@@ -349,6 +349,7 @@ class Offload:
         self.plain_shared_gate = None
         self.plain_pipeline = False  # engine: token t+1 is built before token t is read (see Engine._tokens)
         self.hold_reads = False  # drop_token: the next boundary leaves the started reads in flight
+        self.verifying = False  # engine: a speculative verify call (affine families: its rows take the decode path)
         self.copier = ThreadPoolExecutor(COPY_THREADS) if prompt_mode == "scratch" else None
         if hasattr(adapter, "patch_offload"):
             adapter.patch_offload(self, model)  # the family patches its own MoE calls (decode_layer, prompt_layer)
@@ -528,6 +529,12 @@ class Offload:
         self.stash, self.stash_all = {}, None
         self._verify_slot_reads = self._completed_routes = None
         self.hold_reads = True
+
+    def keep_rows(self, n):
+        """Speculative decoding (affine families): only the first n rows of the verify call just made stay in the
+        model's caches, so the next boundary accounts only their experts."""
+        self.stash = {layer: r[:, :n] for layer, r in self.stash.items()}
+        self.stash_all = None
 
     def complete_plain_token(self):
         """Record that the sampled token has materialized its expert reads."""

@@ -67,7 +67,7 @@ curl http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/jso
 |---|---|---|
 | `--expert-cache-gb` | 8 | expert cache: 4, 5, 6, 7, 8, 9 or 10 GiB ([Expert cache guide](expert-cache.md)); Gemma 4 26B-A4B and Qwen4 MoE: unset = fully in memory, a size (8 experts per layer up to all experts) = experts on SSD |
 | `--two-stage-head` | off | output head in two stages ([Faster decoding](#faster-decoding)) |
-| `--draft` | off | speculative decoding with the DFlash2 draft ([Faster decoding](#faster-decoding)) |
+| `--draft` | off | speculative decoding: Raon-1 mini with its DFlash2 draft; Gemma 4 26B-A4B and Qwen4 35B-A3B with a public draft, greedy requests only ([Faster decoding](#faster-decoding)) |
 | `--sampled-draft-reentry` | off | resume DFlash2 sooner after partial acceptance during sampling. Requires `--draft` |
 | `--draft-packed-codebooks` | unset | directory of lossless DFlash2 codebooks |
 | `--reasoning-effort` | model default (`high`) | `none`, `low`, `medium`, `high`, `xhigh`, `max` |
@@ -128,6 +128,10 @@ Set `--decode-concurrency 1` for sequential decoding. The server also accepts `-
   This can change token sequences for a fixed seed. The expert cache stays warm across requests, so a changed
   sampled response can also affect the output of a later request. In the Python API, pass
   `sampled_draft_reentry=True` to `Engine` with `draft=True`.
+- Gemma 4 and Qwen4 MoE with `--draft`: z-lab's DFlash draft (Gemma 4 26B-A4B) or RadixArk's DFlash2 draft (Qwen4
+  35B-A3B) proposes tokens and the model checks 4 or 7 of them in one call; greedy requests only. Rejected rows leave
+  the caches exactly, but a call of several rows rounds differently from one-row calls, so near-ties can break the
+  other way (README, Other models).
 - Gemma 4 and Qwen4 MoE: plain decoding submits the next token's step before reading the current token (same tokens
   and logits; off for Qwen4 MoE with its embedding tables on disk, on with `--resident-tables`). `RAON_PLAIN_PIPELINE=0`
   turns it off.
@@ -201,6 +205,7 @@ and the expert cache capacity are configured as before.
 |---|---|
 | `generate.py`, `server.py` | command line chat and the OpenAI-compatible server |
 | `engine.py` | model download, conversation KV cache, generation, the draft |
+| `specdec.py` | the public DFlash / DFlash2 drafts of Gemma 4 and Qwen4 MoE and taking rejected rows back out |
 | `offload.py` | the per-layer expert cache and its plans, routing with the cache bonus, decoding, prompts |
 | `store.py` | expert reads from the model's safetensors that bypass the OS file cache |
 | `embedding.py` | embedding tables read from the model file on demand (Raon-1 mini's token embedding; Qwen4 MoE's token embedding and n-gram PLE tables) |

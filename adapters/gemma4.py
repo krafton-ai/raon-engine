@@ -25,6 +25,12 @@ PATTERNS = _PATTERNS + ["processor_config.json"]
 # quality: 0.1 is about 2x (Gemma 4) and 4x (Qwen4) the median gap between the 8th and 9th logit of a decode token;
 # a sweep of 0 to 0.5 on one conversation at 6 and 8 GiB showed no clear quality trend (multi-model-20261209 study)
 TURBO_BETA = 0.1
+# speculative decoding (--draft): z-lab's DFlash draft for gemma-4-26B-A4B-it (bf16, 0.86 GB, block 16)
+DRAFT_REPO = "z-lab/gemma-4-26B-A4B-it-DFlash"
+DRAFT_REVISION = "77d4202772dfe50b2396ec7bac9cfffc7b9e7057"  # pinned default revision
+# proposals verified per round: 4 of the draft's 15 (M4 Max, 8 prompts x 128 tokens in memory: 147 tok/s at 4, 114
+# at 15, plain 127; a 16-row verify call takes 40 ms, a one-row call 10 ms)
+DRAFT_VERIFY = 4
 
 
 def expert_tensor_id(name):
@@ -71,7 +77,7 @@ def guess_experts(router, w32, x, k=None):
 
 def _router_call(self, x):
     c = self._off
-    if x.size // x.shape[-1] > 1:  # prompt: the model's routing; x is kept for the read-ahead guess of the next layer
+    if x.size // x.shape[-1] > 1 and not c.owner.verifying:  # prompt: the model's routing; x is kept for the read-ahead guess of the next layer
         c.router_x = x
         return self._offload_base.__call__(self, x)
     if c.layer == c.owner.order[0]:
@@ -82,7 +88,7 @@ def _router_call(self, x):
 def _experts_call(self, x, top_k_indices, top_k_weights):
     sw = self.switch_glu
     c = sw._off
-    if x.size // x.shape[-1] > 1:
+    if x.size // x.shape[-1] > 1 and not c.owner.verifying:
         guess_x, c.router_x = getattr(c, "router_x", None), None
         y = c.owner.prompt_layer(c, sw, x, top_k_indices, guess_x)
         return (mx.expand_dims(top_k_weights, -1) * y).sum(-2)
@@ -97,3 +103,23 @@ def patch_offload(off, model):
         router._off = sw._off
         swap_class(router, _router_call)
         swap_class(model.layers[i].experts, _experts_call)
+
+
+def _tap_call(self, *args, **kw):
+    out = self._offload_base.__call__(self, *args, **kw)
+    self._tap[0].put(self._tap[1], out[0])
+    return out
+
+
+def draft_hooks(model, draft, taps):
+    """Speculative decoding: the draft reads the outputs of its target layers (the residual stream after layer i, as
+    the reference implementation's hidden_states[i + 1]); returns the draft's input embedding (the target's, with its
+    scale) and output head (the tied embedding; the final softcap does not change the greedy choice)."""
+    inner = getattr(model, "language_model", model).model
+    layers = inner.layers
+    if draft.feature_size != len(draft.layer_ids) * layers[0].self_attn.o_proj.weight.shape[0]:
+        raise ValueError("this draft was made for a target with another hidden size")
+    for slot, i in enumerate(draft.layer_ids):
+        object.__setattr__(layers[i], "_tap", (taps, slot))
+        swap_class(layers[i], _tap_call)
+    return (lambda ids: inner.embed_tokens(ids) * inner.embed_scale), inner.embed_tokens.as_linear

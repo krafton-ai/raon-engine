@@ -13,6 +13,7 @@ from pathlib import Path
 
 import numpy as np
 import mlx.core as mx
+from mlx_lm.models.cache import ArraysCache
 
 from adapters.resident import *  # noqa: F401,F403
 from adapters.affine_moe import *  # noqa: F401,F403
@@ -28,6 +29,9 @@ SIZE_GB = 31.3
 # quality: 0.1 is about 2x (Gemma 4) and 4x (Qwen4) the median gap between the 8th and 9th logit of a decode token;
 # a sweep of 0 to 0.5 on one conversation at 6 and 8 GiB showed no clear quality trend (multi-model-20261209 study)
 TURBO_BETA = 0.1
+# speculative decoding (--draft): RadixArk's DFlash2 draft for Qwen4-35B-A3B (bf16, 0.79 GB, block 8)
+DRAFT_REPO = "RadixArk/Qwen4-35B-A3B-Dflash2"
+DRAFT_REVISION = "162f0a55c9d0649a91eaf7d4514df15f6c5c95c8"  # pinned default revision
 
 
 def load(pkg, lazy=False):
@@ -77,7 +81,7 @@ def guess_experts(moe, w32, x, k=None):
 def _moe_call(self, x):
     sw = self.switch_mlp
     c = sw._off
-    decode = x.size // x.shape[-1] == 1
+    decode = x.size // x.shape[-1] == 1 or c.owner.verifying
     if decode:
         if c.layer == c.owner.order[0]:
             c.owner.start_token(x)
@@ -158,3 +162,94 @@ def _ngram_call(self, ids, cache=None):
     parts = read_rows([(tb, flat[:, j]) for j, tb in enumerate(tables)])
     out = dequantize_rows(tables[0], [np.concatenate([p[i] for p in parts], axis=-1) for i in range(3)])
     return out.reshape(*rows.shape[:2], -1)
+
+
+def _tap_call(self, hyper):
+    out = self._offload_base.__call__(self, hyper)
+    self._tap[0].put(self._tap[1], out[0])
+    return out
+
+
+def draft_hooks(model, draft, taps):
+    """Speculative decoding: the feature of target layer i is the input of layer i + 1's attention (its attention
+    hyper-connection's merge of the four streams), as SGLang's and oMLX's Qwen4 DFlash captures; returns the draft's
+    input embedding and output head (the target's)."""
+    layers = model.layers
+    if draft.feature_size != len(draft.layer_ids) * model.args.text.hidden_size:
+        raise ValueError("this draft was made for a target with another hidden size")
+    for slot, i in enumerate(draft.layer_ids):
+        mix = layers[i + 1].attn_hyper_connection
+        object.__setattr__(mix, "_tap", (taps, slot))
+        swap_class(mix, _tap_call)
+    return model.model.embed_tokens, model.lm_head
+
+
+# Speculative decoding: a verify call runs several rows through the recurrent layers; when only the first rows are
+# kept, their states are recomputed from what the call recorded: a convolution state is the window of its input that
+# ends at the last kept row, the gated delta state is the recurrence run again over the kept rows' inputs (no
+# projections), and the n-gram history is the kept tokens.
+_REC = None
+
+
+def _install_recorder():
+    from vendor.mlx_lm_qwen4.qwen4_exp import layers as L
+    if getattr(L, "_raon_recorder", False):
+        return
+    keep_last, delta = L._keep_last, L.gated_delta_update
+
+    def _keep_last(x, *, n, lengths):
+        out = keep_last(x, n=n, lengths=lengths)
+        if _REC is not None:
+            _REC[id(out)] = ("window", out, x, n)
+        return out
+
+    def _gated_delta_update(q, k, v, **kw):
+        out, state = delta(q, k, v, **kw)
+        if _REC is not None:
+            _REC[id(state)] = ("delta", state, (q, k, v), kw)
+        return out, state
+
+    L._keep_last, L.gated_delta_update, L._raon_recorder = _keep_last, _gated_delta_update, True
+    L._raon_delta = delta
+
+
+class RecurrentRows:
+    """Records a verify call's recurrent inputs (a context manager around the call); keep(n, ids) then leaves every
+    recurrent cache as after only its first n rows (ids: their tokens)."""
+
+    def __init__(self, model, cache):
+        _install_recorder()
+        self.model, self.cache = model, cache
+        self.before = [list(c.cache) if isinstance(c, ArraysCache) else None for c in cache]
+
+    def __enter__(self):
+        global _REC
+        _REC = self.rec = {}
+        return self
+
+    def __exit__(self, *exc):
+        global _REC
+        _REC = None
+
+    def keep(self, n, ids):
+        from vendor.mlx_lm_qwen4.qwen4_exp import layers as L
+        for layer, c, old in zip(self.model.layers, self.cache, self.before):
+            if old is None:
+                continue
+            if c.lengths is not None:
+                raise ValueError("speculative decoding: padded batches are not supported")
+            for j, a in enumerate(c.cache):
+                if layer.ple is not None and j == 3:  # n-gram history: the last tokens, xor eos (as the model keeps it)
+                    ng = layer.ple.ple_embedding
+                    m = ng.ngram_size - 1
+                    prev = old[3] if old[3] is not None else mx.zeros((1, m), mx.int32)
+                    new = mx.array([ids], prev.dtype) ^ ng.eos_token_id
+                    c.cache[3] = mx.concatenate([prev, new], axis=1)[:, -m:]
+                    continue
+                kind, _, x, arg = self.rec[id(a)]
+                if kind == "window":  # x = the state before the call joined with the call's rows
+                    c.cache[j] = mx.contiguous(x[:, n:n + arg])
+                else:
+                    q, k, v = x
+                    kw = dict(arg, a=arg["a"][:, :n], b=arg["b"][:, :n], mask=None)
+                    c.cache[j] = L._raon_delta(q[:, :n], k[:, :n], v[:, :n], **kw)[1]
