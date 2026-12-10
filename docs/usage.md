@@ -88,7 +88,7 @@ venv/bin/python bench.py --model $Q --runs turbo:8,turbo:8:draft --repeat 3
 | `--draft` | z-lab DFlash draft, 4 proposals checked per call; pauses below 3.0 tokens per call | RadixArk DFlash2 draft, 7 checked per call; pauses below 2.5 |
 | `--thinking` / `chat_template_kwargs.enable_thinking` | the template's thinking switch; the thought channel (`<\|channel>thought ...`) is part of the answer text | the template's switch (system line "Reasoning effort is set to high", generation prompt ends with `<think>`); the thinking up to `</think>` is part of the answer text |
 | `--reasoning-effort` | `none` only (thinking off) | `none` only |
-| `--two-stage-head`, `--prompt-mode pool`, `--prompt-cache-gb`, `--sampled-draft-reentry`, `--draft-packed-codebooks`, `--draft-request-consensus`, `--early-expert-reads`, `--metal-greedy-head`, `--partitioned-head` | Raon-1 mini only | Raon-1 mini only |
+| `--experimental-batch`, `--two-stage-head`, `--prompt-mode pool`, `--prompt-cache-gb`, `--sampled-draft-reentry`, `--draft-packed-codebooks`, `--draft-request-consensus`, `--early-expert-reads`, `--metal-greedy-head`, `--partitioned-head` | Raon-1 mini only | Raon-1 mini only |
 | `RAON_PLAIN_PIPELINE=0` | turns the decode pipeline off | turns it off (it is off anyway with the tables on disk) |
 
 `--draft` applies to greedy requests (temperature 0); a sampled request decodes plainly with the same engine. A new

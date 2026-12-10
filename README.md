@@ -25,7 +25,7 @@ GSM8K and **−2.1 points** on LiveCodeBench v6.
 | Gemma 4 26B-A4B | `mlx-community/gemma-4-26b-a4b-it-4bit` | 15.4 GB | optional (`--expert-cache-gb`) | z-lab DFlash, greedy | — |
 | Qwen4 35B-A3B | `mlx-community/Qwen4-35B-A3B-4bit-text` | 31.3 GB | optional (`--expert-cache-gb`) | RadixArk DFlash2, greedy | — |
 
-Decode speed on general prompts, M4 Max, 8 GiB expert cache with `--draft`: Raon-1 mini 136.7 tok/s (with the 2-bit
+Decode speed on general prompts, M4 Max, 8 GiB expert cache with `--draft`: Raon-1 mini 132.1 tok/s (with the 2-bit
 head), Gemma 4 26B-A4B 136.9 tok/s, Qwen4 35B-A3B 97.2 tok/s. Details for Gemma 4 and Qwen4: [Other models](#other-models).
 
 ## Quick start
@@ -190,7 +190,7 @@ venv/bin/python server.py --experimental-batch --decode-concurrency 4
 ```
 
 The server defaults to Batch 1. The flag groups compatible greedy requests up to the configured cap
-and requires the standard head with DFlash2 off. [Batch speed and quality by cache size](docs/batching.md)
+and requires Raon-1 mini with the standard head and DFlash2 off. [Batch speed and quality by cache size](docs/batching.md)
 
 ### Decode optimizations
 

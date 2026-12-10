@@ -88,6 +88,8 @@ class Worker(threading.Thread):
     def run(self):
         try:
             self.eng = engine_from(self.args)
+            if self.args.experimental_batch and self.args.decode_concurrency > 1 and not self.eng.ad.OFFLOAD:
+                raise ValueError(f"--experimental-batch: Raon-1 mini only, not {self.eng.ad.NAME}")
         except BaseException as e:  # report and stop
             self.load_error = e
             return

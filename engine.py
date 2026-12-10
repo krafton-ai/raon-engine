@@ -425,6 +425,8 @@ class Engine:
 
     def run_batch(self, prompts, limits, cancelled, on_text, on_done):
         """Decode equal-length greedy requests. Callbacks are indexed by batch row."""
+        if not self.ad.OFFLOAD:
+            raise ValueError(f"experimental batching: Raon-1 mini only, not {self.ad.NAME}")
         if self.gen is not None or self.two_stage_head:
             raise ValueError("experimental batching requires the standard head and no draft")
         size = len(prompts)
