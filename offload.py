@@ -27,7 +27,7 @@ would push out the ones the answer needs.
 
 The model specifics come from the adapter passed in (Raon-1 mini: adapters/raon.py; MoE models with affine experts:
 adapters/affine_moe.py and its family modules, which patch their own MoE calls and use decode_layer/prompt_layer
-below; prompt mode scratch only, no cache plans yet: the slots are spread evenly)."""
+below; prompt mode scratch only; any cache size, split by the family's plan for the sizes it has one for, else evenly)."""
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor, wait
 import numpy as np
@@ -51,12 +51,16 @@ def turbo_beta(budget_gib, store):
     return 0.1 if budget_gib * 2**30 >= 0.4 * total else 0.2
 
 
-def layer_caps(budget_gib, n_layers, n_exp, record_bytes, plans, even=False):
+def layer_caps(budget_gib, n_layers, n_exp, record_bytes, plans, even=False, any_size=False, plan_for=None):
     """Cache slots per MoE layer for a cache size in whole GiB that has a plan (adapter.TURBO_CACHE_PLANS); even: the
-    plan's total spread evenly over the layers instead. A model without plans: any size, spread evenly (at most all
-    experts of a layer)."""
-    if not plans:
+    plan's total spread evenly over the layers instead. any_size (models without fixed sizes): any size, spread evenly
+    (at most all experts of a layer), or by the plan for this size when there is one and the model is the one the
+    plans were made for (plan_for = (MoE layers, experts per layer, record bytes)) and even is not set."""
+    if any_size or not plans:
         slots = min(int(budget_gib * 2**30 // record_bytes), n_layers * n_exp)
+        caps = plans.get(budget_gib) if plans and not even and plan_for == (n_layers, n_exp, record_bytes) else None
+        if caps is not None and len(caps) == n_layers and sum(caps) == slots and max(caps) <= n_exp:
+            return list(caps)
         return [slots // n_layers + (1 if j < slots % n_layers else 0) for j in range(n_layers)]
     if budget_gib not in plans:
         raise ValueError(f"expert cache size must be one of {', '.join(map(str, sorted(plans)))} GiB, got {budget_gib}")
@@ -261,9 +265,11 @@ class LayerCache:
 
 
 class Offload:
-    """budget_gib: memory of the expert slots, a whole number of GiB with a plan (4 to 10). On top come two prompt buffers: POOL_ROUND + 1 experts each with
+    """budget_gib: memory of the expert slots, a whole number of GiB with a plan (4 to 10; models with
+    EXPERT_OFFLOAD: any size). On top come two prompt buffers: POOL_ROUND + 1 experts each with
     prompt_mode pool, all experts of a layer each with scratch. The slots are split over the layers by
-    adapter.TURBO_CACHE_PLANS (cache_split "plan"; "even": the same number per layer)."""
+    adapter.TURBO_CACHE_PLANS (cache_split "plan"; "even": the same number per layer; models with EXPERT_OFFLOAD: even
+    for a size without a plan). self.cache_split: the split in use."""
 
     defer_slot_write_fence = False
 
@@ -292,7 +298,8 @@ class Offload:
         if [m[0] for m in moe] != self.store.layers:
             self.store.close()
             raise ValueError(f"the model files hold MoE layers {self.store.layers}, the model has {[m[0] for m in moe]}")
-        if not adapter.TURBO_CACHE_PLANS:  # any size from top_k slots per layer up to all experts
+        any_size = getattr(adapter, "EXPERT_OFFLOAD", False) or not adapter.TURBO_CACHE_PLANS
+        if any_size:  # any size from top_k slots per layer up to all experts
             lo, hi = self.cache_range = cache_range(self.store, adapter.top_k(moe[0][2]))
             if not lo <= budget_gib <= hi:
                 self.store.close()
@@ -307,10 +314,14 @@ class Offload:
                             else adapter.TURBO_BETA)
         try:
             caps = self.caps = layer_caps(budget_gib, len(moe), n_exp, self.store.record_bytes, adapter.TURBO_CACHE_PLANS,
-                                          even=cache_split == "even")
+                                          even=cache_split == "even", any_size=any_size,
+                                          plan_for=getattr(adapter, "TURBO_CACHE_PLANS_FOR", None))
         except ValueError:
             self.store.close()
             raise
+        # the split in use: plan, or even (asked for, or no plan for this size and model)
+        self.cache_split = "plan" if cache_split == "plan" and (not any_size or caps != layer_caps(
+            budget_gib, len(moe), n_exp, self.store.record_bytes, {}, any_size=True)) else "even"
         if prompt_mode == "pool" and not supports_pool(moe[0][1]):
             self.store.close()
             raise ValueError("prompt mode pool needs NVFP4 experts (group 16): use --prompt-mode scratch")

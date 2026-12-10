@@ -29,9 +29,29 @@ SIZE_GB = 31.3
 # quality: 0.1 is about 2x (Gemma 4) and 4x (Qwen4) the median gap between the 8th and 9th logit of a decode token;
 # a sweep of 0 to 0.5 on one conversation at 6 and 8 GiB showed no clear quality trend (multi-model-20261209 study)
 TURBO_BETA = 0.1
+# expert cache slots per MoE layer (positions 0..39) for each cache size in GiB (Qwen4-35B-A3B only: the plans
+# apply when the model has these MoE layers, experts and record bytes; other sizes split evenly): more slots where
+# the routing weight of the experts a token would miss is larger, simulated on the routing of 128 prompts that
+# are not the evaluation prompts (multi-model-20261209 study, run 20261209-2012-cache-plans). Kept only for the sizes
+# where, on 64 held-out prompts, neither top-1 nor KL against the model in memory was worse than the even split.
+TURBO_CACHE_PLANS_FOR = (40, 256, 1769472)  # (MoE layers, experts per layer, record bytes)
+TURBO_CACHE_PLANS = {
+    4: (99, 72, 80, 64, 80, 56, 48, 48, 56, 56, 48, 48, 56, 56, 96, 48, 40, 48, 88, 40, 40, 56, 64, 56, 40, 56, 72,
+        56, 56, 64, 56, 56, 56, 56, 56, 64, 64, 64, 80, 88),
+    6: (144, 112, 128, 88, 112, 88, 64, 72, 88, 80, 64, 72, 96, 96, 144, 64, 64, 72, 120, 48, 56, 72, 104, 96, 56, 80,
+        112, 80, 88, 96, 96, 72, 80, 88, 96, 104, 104, 96, 120, 128),
+    8: (176, 152, 160, 120, 144, 128, 88, 104, 120, 126, 88, 112, 120, 136, 184, 88, 88, 104, 168, 64, 64, 104, 144,
+        128, 72, 104, 144, 104, 112, 136, 120, 104, 112, 120, 120, 136, 128, 112, 152, 168),
+    10: (200, 176, 184, 144, 176, 160, 112, 136, 152, 152, 120, 136, 152, 160, 216, 120, 112, 136, 200, 88, 88, 144,
+         184, 160, 104, 136, 168, 140, 152, 168, 160, 144, 136, 152, 152, 168, 160, 152, 176, 192),
+}
 # speculative decoding (--draft): RadixArk's DFlash2 draft for Qwen4-35B-A3B (bf16, 0.79 GB, block 8)
 DRAFT_REPO = "RadixArk/Qwen4-35B-A3B-Dflash2"
 DRAFT_REVISION = "162f0a55c9d0649a91eaf7d4514df15f6c5c95c8"  # pinned default revision
+# tokens per round below which the draft pauses (specdec.Speculator): M4 Max, 2026-12-09 exclusive bench (40 prompts x
+# 3), 8 GiB cache: a round took 35.0 ms (tables on disk) and 32.0 ms (tables in memory), a plain token 14.1 and
+# 13.1 ms -> 2.5 both
+DRAFT_FALLBACK_BELOW = 2.5
 
 
 def load(pkg, lazy=False):

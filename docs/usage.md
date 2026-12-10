@@ -46,7 +46,10 @@ eng.close()
 ```
 
 `chat()` and `complete()` (raw text) also take `temperature`, `top_p`, `top_k`, `stop`, `on_text` (streamed text) and
-`reasoning_effort`.
+`reasoning_effort`; `chat()` also `enable_thinking`. The result also has `ttft_s` (time to the first token),
+`decode_s` (first to last token), `reused_tokens` (prompt tokens taken from the conversation's KV cache) and, with a
+Gemma 4 or Qwen4 MoE draft, `accepted_length` (tokens per verify call). `Engine(model=..., expert_cache_gb=...,
+draft=True, resident_tables=..., cache_split=..., enable_thinking=...)` takes the command line options.
 
 ### OpenAI-compatible server
 
@@ -59,7 +62,67 @@ curl http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/jso
 - Endpoints: `/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/health`.
 - Request fields: `stream`, `max_tokens`, `temperature`, `top_p`, `top_k`, `stop`, `reasoning_effort`,
   `chat_template_kwargs.enable_thinking`.
-- One request at a time. A request that continues the previous conversation only processes the new messages.
+- One request at a time. A request that continues the previous conversation only processes the new messages;
+  `usage.prompt_tokens_details.cached_tokens` says how many prompt tokens were reused. A non-streamed answer also
+  carries the engine's numbers under `offload` (`ttft_s`, `decode_tok_s`, `peak_gb`, ...).
+
+### Gemma 4 and Qwen4 MoE
+
+`generate.py`, `server.py` and `bench.py` take `--model` and the same options for them:
+
+```bash
+G=mlx-community/gemma-4-26b-a4b-it-4bit; Q=mlx-community/Qwen4-35B-A3B-4bit-text
+venv/bin/python generate.py --model $G                                    # fully in memory (about 15 GB)
+venv/bin/python generate.py --model $G --expert-cache-gb 8 --draft        # experts on SSD, public draft
+venv/bin/python generate.py --model $Q --expert-cache-gb 8 --thinking     # tables on disk too (about 11 GB)
+venv/bin/python server.py --model $Q --expert-cache-gb 8 --resident-tables --draft --port 8080
+venv/bin/python bench.py --model $Q --runs turbo:8,turbo:8:draft --repeat 3
+```
+
+| what | Gemma 4 26B-A4B | Qwen4 35B-A3B |
+|---|---|---|
+| fully in memory (no `--expert-cache-gb`) | about 15 GB | about 32 GB |
+| `--expert-cache-gb` | 0.75 to 12.0 GiB (8 experts per layer to all) | 0.53 to 16.9 GiB |
+| `--cache-split plan` (default) | plans for 4 and 8 GiB, other sizes even | plans for 4, 6, 8 and 10 GiB |
+| `--resident-tables` | not needed (its embedding is the output head, in memory) | with `--expert-cache-gb`: tables in memory (11.0 GiB more), allows the decode pipeline |
+| `--draft` | z-lab DFlash draft, 4 proposals checked per call; pauses below 3.0 tokens per call | RadixArk DFlash2 draft, 7 checked per call; pauses below 2.5 |
+| `--thinking` / `chat_template_kwargs.enable_thinking` | the template's thinking switch; the thought channel (`<\|channel>thought ...`) is part of the answer text | the template's switch (system line "Reasoning effort is set to high", generation prompt ends with `<think>`); the thinking up to `</think>` is part of the answer text |
+| `--reasoning-effort` | `none` only (thinking off) | `none` only |
+| `--two-stage-head`, `--prompt-mode pool`, `--prompt-cache-gb`, `--sampled-draft-reentry`, `--draft-packed-codebooks`, `--draft-request-consensus`, `--early-expert-reads`, `--metal-greedy-head`, `--partitioned-head` | Raon-1 mini only | Raon-1 mini only |
+| `RAON_PLAIN_PIPELINE=0` | turns the decode pipeline off | turns it off (it is off anyway with the tables on disk) |
+
+`--draft` applies to greedy requests (temperature 0); a sampled request decodes plainly with the same engine. A new
+chat turn reuses the previous turn's KV cache with or without the draft. Like Raon-1 mini's draft it pauses where few
+proposals pass (after 4 calls, 32 to 256 tokens decoded plainly, then it drafts again; `RAON_FALLBACK_BELOW` sets the
+level, 0 = never). The draft pays off on code, math and repetitive answers; very short answers (Gemma 4 on KMMLU)
+end before it can pause and stay slower ([README speed table](../README.md#speed-of-gemma-4-and-qwen4-moe-on-m4-max)).
+With `--expert-cache-gb` the draft lowers quality against the model in memory more than plain decoding does
+([README quality table](../README.md#quality-of-gemma-4-and-qwen4-moe-against-the-model-in-memory)); with an 8 GiB
+cache Qwen4 35B-A3B differs from the model in memory at about 1 token in 21 even without it.
+Raw completions (`/v1/completions`, `complete()`) of the instruction-tuned Gemma 4 package give poor text (mlx_lm's
+own generate does too); use chat.
+
+### Benchmark
+
+```bash
+venv/bin/python bench.py                                              # Raon-1 mini: turbo:8 turbo:4 resident
+venv/bin/python bench.py --model mlx-community/gemma-4-26b-a4b-it-4bit \
+    --runs resident,resident:draft,turbo:8,turbo:8:draft --repeat 3 \
+    --prompts bench_prompts.jsonl,bench_structured.jsonl
+```
+
+For Gemma 4 and Qwen4 MoE a run is `resident[:flags]` or `turbo:GiB[:flags]` with the flags `draft`, `even`,
+`tables` (Qwen4 MoE `--resident-tables`), `think` and `nopipe` (`RAON_PLAIN_PIPELINE=0`). Every prompt is a new
+conversation with the model's chat template (the `user` field of the prompt files), greedy, up to `--max-new` tokens
+(256); the expert cache stays warm across prompts. Then `--long-reps` generated prompts of each `--long` length
+(2,048 and 8,192 tokens) measure prefill tok/s and the time to the first token. `--repeat` runs each setting again in
+a fresh process (settings interleaved) and the summary gives means with 95% intervals over the clean repeats, peak
+MLX memory per request and the process's peak footprint. A repeat is not clean when a heavy process (90% CPU or more,
+Spotlight, bfs, Time Machine, another Python or inference engine) runs at its start or end, or the GPU is busy
+(20% or more) between processes; such repeats are listed under `excluded repeats` with the reason in
+`summary.json`, and decode tok/s including them is shown next to the clean value. Run an excluded repeat again with
+`--first-repeat N --repeat 1 --runs SETTING --out OTHER` and join the folders with `--summarize FIRST,OTHER --out
+JOINED` (a later folder's setting and repeat replaces the earlier one).
 
 ### Options
 
@@ -70,15 +133,15 @@ curl http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/jso
 | `--draft` | off | speculative decoding: Raon-1 mini with its DFlash2 draft; Gemma 4 26B-A4B and Qwen4 35B-A3B with a public draft, greedy requests only ([Faster decoding](#faster-decoding)) |
 | `--sampled-draft-reentry` | off | resume DFlash2 sooner after partial acceptance during sampling. Requires `--draft` |
 | `--draft-packed-codebooks` | unset | directory of lossless DFlash2 codebooks |
-| `--reasoning-effort` | model default (`high`) | `none`, `low`, `medium`, `high`, `xhigh`, `max` |
-| `--thinking` | off | let the model think first |
+| `--reasoning-effort` | model default (`high`) | `none`, `low`, `medium`, `high`, `xhigh`, `max` (Gemma 4, Qwen4 MoE: `none` only) |
+| `--thinking` | off | let the model think first (Gemma 4, Qwen4 MoE: their chat template's thinking switch) |
 | `--max-tokens`, `--temperature`, `--top-p` | 1024, 0, 1 | generation (temperature 0 = greedy) |
 | `--top-k` | 0 | limit sampling to the top 1–64 tokens (0 uses the full vocabulary) |
 | `--prompt-mode` | pool | `scratch`: prompts through a buffer of all experts; faster prompts, about 0.9 GB more memory; same outputs (Gemma 4 and Qwen4 MoE: scratch only; their prompts also leave the experts of their last tokens in the cache) |
 | `--prefill-chunk` | 8192 | long prompts are processed in chunks of this many tokens (0 = all at once) |
-| `--prompt-cache-gb` | 0.25 | with `--draft`: freed buffers MLX may keep while a prompt is processed (more = slightly faster long prompts, more memory) |
+| `--prompt-cache-gb` | 0.25 | Raon-1 mini with `--draft`: freed buffers MLX may keep while a prompt is processed (more = slightly faster long prompts, more memory) |
 | `--resident-tables` | off | Qwen4 MoE with `--expert-cache-gb`: keep the token embedding and the n-gram PLE tables in memory (11.0 GiB more) instead of reading their rows from the model files; same outputs |
-| `--cache-split` | plan | `even`: the same number of cache slots in every layer (Gemma 4 and Qwen4 MoE: even only) |
+| `--cache-split` | plan | `even`: the same number of cache slots in every layer (Gemma 4 26B-A4B has plans for 4 and 8 GiB, Qwen4 35B-A3B for 4, 6, 8 and 10 GiB; their other sizes are even) |
 | `--model`, `--revision` | Raon-1 mini, its tested revision | model location: a Hugging Face repo id or a local folder of Raon-1 mini, Gemma 4 or Qwen4 MoE; Raon-1 mini and the default Gemma 4 and Qwen4 repos are pinned, another repo defaults to its latest revision |
 | `--prompt`, `--system` | | `generate.py`: one question and exit; a system message |
 | `--host`, `--port` | 127.0.0.1, 8080 | `server.py` |
@@ -211,7 +274,7 @@ and the expert cache capacity are configured as before.
 | `embedding.py` | embedding tables read from the model file on demand (Raon-1 mini's token embedding; Qwen4 MoE's token embedding and n-gram PLE tables) |
 | `adapters/__init__.py` | picks the adapter of a model from its `config.json` `model_type` |
 | `adapters/raon.py` | everything specific to Raon-1 mini, including the cache plans |
-| `adapters/resident.py`, `adapters/gemma4.py`, `adapters/qwen4.py` | Gemma 4 and Qwen4 MoE with their MLX model code: fully in memory, or their MoE calls patched for the expert offload |
+| `adapters/resident.py`, `adapters/gemma4.py`, `adapters/qwen4.py` | Gemma 4 and Qwen4 MoE with their MLX model code: fully in memory, or their MoE calls patched for the expert offload; their cache plans |
 | `adapters/affine_moe.py` | expert offload pieces shared by MoE models with affine-quantized experts (nine-piece records, slots) |
 | `vendor/mlx_lm_qwen4/` | the Qwen4 MoE model code of mlx-lm, not yet in a release ([vendor/README.md](../vendor/README.md)) |
 | `tools/tiny_qwen4.py` | a tiny random Qwen4 package for tests |

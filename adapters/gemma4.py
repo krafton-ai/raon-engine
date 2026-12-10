@@ -25,12 +25,28 @@ PATTERNS = _PATTERNS + ["processor_config.json"]
 # quality: 0.1 is about 2x (Gemma 4) and 4x (Qwen4) the median gap between the 8th and 9th logit of a decode token;
 # a sweep of 0 to 0.5 on one conversation at 6 and 8 GiB showed no clear quality trend (multi-model-20261209 study)
 TURBO_BETA = 0.1
+# expert cache slots per MoE layer (positions 0..29) for each cache size in GiB (Gemma 4 26B-A4B only: the plans
+# apply when the model has these MoE layers, experts and record bytes; other sizes split evenly): more slots where
+# the routing weight of the experts a token would miss is larger, simulated on the routing of 128 prompts that
+# are not the evaluation prompts (multi-model-20261209 study, run 20261209-2012-cache-plans). Kept only for the sizes
+# where, on 64 held-out prompts, neither top-1 nor KL against the model in memory was worse than the even split
+# (6 and 10 GiB: not kept, those sizes split evenly).
+TURBO_CACHE_PLANS_FOR = (30, 128, 3345408)  # (MoE layers, experts per layer, record bytes)
+TURBO_CACHE_PLANS = {
+    4: (64, 72, 52, 48, 36, 44, 44, 48, 44, 40, 28, 32, 32, 32, 32, 40, 40, 36, 44, 40, 40, 40, 36, 40, 40, 40, 48,
+        44, 55, 52),
+    8: (116, 120, 104, 92, 76, 84, 88, 96, 96, 84, 60, 72, 72, 80, 71, 96, 84, 84, 84, 80, 76, 72, 68, 72, 76, 76, 92,
+        92, 104, 100),
+}
 # speculative decoding (--draft): z-lab's DFlash draft for gemma-4-26B-A4B-it (bf16, 0.86 GB, block 16)
 DRAFT_REPO = "z-lab/gemma-4-26B-A4B-it-DFlash"
 DRAFT_REVISION = "77d4202772dfe50b2396ec7bac9cfffc7b9e7057"  # pinned default revision
 # proposals verified per round: 4 of the draft's 15 (M4 Max, 8 prompts x 128 tokens in memory: 147 tok/s at 4, 114
 # at 15, plain 127; a 16-row verify call takes 40 ms, a one-row call 10 ms)
 DRAFT_VERIFY = 4
+# tokens per round below which the draft pauses (specdec.Speculator): M4 Max, 2026-12-09 exclusive bench (40 prompts x
+# 3): a round took 25.4 ms in memory and 24.7 ms with the 8 GiB cache, a plain token 7.8 and 8.2 ms -> 3.3 and 3.0
+DRAFT_FALLBACK_BELOW = 3.0
 
 
 def expert_tensor_id(name):

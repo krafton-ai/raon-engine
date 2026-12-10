@@ -15,7 +15,7 @@ float reductions (a near tie of the top two logits can flip).
 Draft checkpoints are the published bf16 files (qwen3-style draft layers; DFlash2 adds grouped dynamic convolutions
 around attention and MLP and a candidate selector). The draft's linears are quantized to affine 4-bit (group 64) at
 load unless draft_bits is None; this only changes the proposals."""
-import json
+import json, os
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -24,6 +24,7 @@ import mlx.nn as nn
 from mlx_lm.models.cache import ArraysCache, RotatingKVCache
 
 DRAFT_BITS = 4  # draft linears quantized at load (affine, group 64); None keeps bf16
+CHECK_ROUNDS, FALLBACK_TOKENS, FALLBACK_MAX = 4, 32, 256  # acceptance fallback (Speculator), as Raon-1 mini's generator
 
 
 class Taps:
@@ -275,6 +276,11 @@ class Speculator:
         # proposals verified per round (the draft always proposes a whole block): a verify row costs more than the
         # chance that it is accepted gains when the family sets fewer
         self.k = min(getattr(ad, "DRAFT_VERIFY", self.draft.block - 1), self.draft.block - 1)
+        # acceptance fallback, as Raon-1 mini's DFlash2 generator: after CHECK_ROUNDS rounds, when the running average
+        # (0.7 old + 0.3 new) of tokens per round is below fallback_below, decode plainly for FALLBACK_TOKENS tokens
+        # (doubled up to 256 while it stays low), then draft again. The family sets the level where a round costs as
+        # much as the tokens it yields would cost one by one; RAON_FALLBACK_BELOW overrides it (0 = never).
+        self.fallback_below = float(os.environ.get("RAON_FALLBACK_BELOW", getattr(ad, "DRAFT_FALLBACK_BELOW", 0.0)))
 
     @contextmanager
     def capture(self):

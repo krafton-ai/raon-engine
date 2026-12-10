@@ -125,9 +125,11 @@ def prefill_rows(model, rows, cache, chunk, spec=None):
 class Engine:
     """expert_cache_gb: memory of the expert cache in GiB. Raon-1 mini: 4 to 10 (default 8). Gemma 4 26B-A4B and Qwen4
     MoE: None (default) runs them fully in memory; a size from top_k experts per layer up to all experts turns the
-    expert offload on (prompt mode scratch, slots spread evenly), and Qwen4 MoE's token embedding and n-gram PLE tables
-    are then read from disk unless resident_tables. prompt_mode and cache_split default to pool and plan
-    for Raon-1 mini, scratch and even for the others."""
+    expert offload on (prompt mode scratch; the slots split by the model's plan where it has one: Gemma 4 26B-A4B 4 and
+    8 GiB, Qwen4 35B-A3B 4, 6, 8 and 10 GiB; other sizes evenly), and Qwen4 MoE's token embedding and n-gram PLE
+    tables are then read from disk unless resident_tables.
+    prompt_mode defaults to pool for Raon-1 mini and scratch for the others; cache_split to plan ("even": the same
+    number of slots in every layer)."""
 
     def __init__(self, model=REPO, revision=None, expert_cache_gb=None, prefill_chunk=PREFILL_CHUNK,
                  enable_thinking=False, fill=True, reasoning_effort=None, two_stage_head=False, draft=False,
@@ -139,12 +141,12 @@ class Engine:
             expert_cache_gb = 8 if expert_cache_gb is None else expert_cache_gb
             prompt_mode, cache_split = prompt_mode or "pool", cache_split or "plan"
         else:
-            prompt_mode, cache_split = prompt_mode or "scratch", cache_split or "even"
+            prompt_mode, cache_split = prompt_mode or "scratch", cache_split or "plan"
             if expert_cache_gb is not None:
                 if not getattr(ad, "EXPERT_OFFLOAD", False):
                     raise ValueError(f"{ad.NAME} has no expert offload: leave the expert cache size unset")
-                if prompt_mode != "scratch" or cache_split != "even":
-                    raise ValueError(f"{ad.NAME} expert offload: prompt mode scratch and cache split even only")
+                if prompt_mode != "scratch":
+                    raise ValueError(f"{ad.NAME} expert offload: prompt mode scratch only")
         if expert_cache_gb is not None and float(expert_cache_gb).is_integer():
             expert_cache_gb = int(expert_cache_gb)
         self.offload = offload = ad.OFFLOAD or expert_cache_gb is not None
@@ -282,7 +284,7 @@ class Engine:
             print(f"[Raon Engine {__version__} | {ad.NAME} expert offload | load {load_s:.1f} s, memory {mem:.1f} GB, "
                   f"beta {off.beta}, expert cache {expert_cache_gb} GiB ({sum(off.caps)} slots, "
                   f"{expert_cache_gb / hi:.0%} of all experts; allowed {lo:.4g} to {hi:.4g} GiB), prompt mode "
-                  f"{prompt_mode}, cache split even, embedding tables {'on disk' if self.disk_embedding else 'in memory'}, "
+                  f"{prompt_mode}, cache split {off.cache_split}, embedding tables {'on disk' if self.disk_embedding else 'in memory'}, "
                   f"prefill chunk {prefill_chunk}]", file=sys.stderr)
         else:
             print(f"[Raon Engine {__version__} | {ad.NAME} in memory | load {load_s:.1f} s, memory {mem:.1f} GB, "
@@ -372,6 +374,7 @@ class Engine:
             raise ValueError("empty input")
         stop = [x for x in (stop or []) if x]
         mx.reset_peak_memory()
+        self._t_req, self._t_first = time.perf_counter(), None
         if self.gen is not None:
             return self._run_draft(text, max_tokens, temperature, top_p, stop, on_text, top_k=top_k)
         if self.cache_text and text.startswith(self.cache_text):
@@ -548,11 +551,26 @@ class Engine:
         including the first one that differs from a proposal. After the consumer has taken what it wants of a round,
         the rows after the last yielded token leave the KV cache, the recurrent states, the expert cache's
         accounting and the draft's context, so the caches end as after the plain loop: every yielded token but the
-        last is in the cache."""
+        last is in the cache. When few proposals pass (specdec.Speculator.fallback_below), stretches of tokens are
+        decoded one by one (_spec_plain), as Raon-1 mini's generator does."""
         sp, off = self.spec, self.off
         y, n = first, 0
-        self._spec_rounds = 0
+        self._spec_rounds = self._spec_plain_n = 0
+        ema, rounds, chunk = None, 0, specdec.FALLBACK_TOKENS
         while n < max_tokens:
+            if rounds >= specdec.CHECK_ROUNDS and ema < sp.fallback_below:
+                plain = self._spec_plain(y, min(chunk, max_tokens - n))
+                try:
+                    for y in plain:
+                        n += 1
+                        yield y
+                finally:
+                    plain.close()
+                chunk = min(chunk * 2, specdec.FALLBACK_MAX)  # still low at the next check: decode plainly longer
+                ema, rounds = None, 0
+                continue
+            if rounds >= specdec.CHECK_ROUNDS:
+                chunk = specdec.FALLBACK_TOKENS
             k = min(sp.k, max_tokens - n - 1)
             if k:
                 prop = sp.draft.propose(y, sp.draft.block - 1, sp.embed, sp.head)[:k]
@@ -574,6 +592,8 @@ class Engine:
             while acc < k and rows[acc + 1] == tgt[acc]:
                 acc += 1
             self._spec_rounds += 1
+            rounds += 1
+            ema = acc + 1 if ema is None else 0.7 * ema + 0.3 * (acc + 1)
             given = 0
             try:
                 for t in tgt[:acc + 1]:
@@ -588,6 +608,24 @@ class Engine:
                     off.keep_rows(given)
                 sp.draft.add_context(feats[:given])
             y = tgt[acc]
+
+    def _spec_plain(self, y, count):
+        """The draft's low-acceptance fallback: `count` plain one-row greedy steps from token y (the same calls as the
+        plain loop), capturing the draft's taps; the draft reads them once at the end, also when the consumer stops
+        early. Yields the tokens."""
+        sp, feats = self.spec, []
+        try:
+            for _ in range(count):
+                with sp.capture():
+                    lg = self.model(mx.array([[y]]), cache=self.cache)[0, -1]
+                feats.append(sp.taps.take())
+                mx.async_eval(lg, feats[-1])
+                y = self.ad.greedy(self.G, lg)
+                self._spec_plain_n += 1
+                yield y
+        finally:
+            if feats:
+                sp.draft.add_context(mx.concatenate(feats, axis=0))
 
     def _tokens_pipelined(self, first, max_tokens, sampler):
         """Same tokens as the plain loop, one step ahead: token t+1 is built and submitted from token t's pending id
@@ -639,6 +677,8 @@ class Engine:
         out, finish, shown, cut = [], "length", "", None
         hold = max((len(x) for x in stop), default=1) - 1  # a stop string may still be completing: hold its length back
         for y in tokens:
+            if self._t_first is None:
+                self._t_first = time.perf_counter()
             if y in self.eos:
                 finish = "stop"
                 break
@@ -673,7 +713,8 @@ class Engine:
                 out, finish, cut, full, answer = self._collect(tokens, stop, on_text)
         finally:
             tokens.close()  # a pipelined loop settles the step it fed ahead
-        dt = time.perf_counter() - t
+        t_end = time.perf_counter()
+        dt = t_end - t
         # A chosen token is fed on the next step, so the last one is not in the cache yet unless the answer ended with
         # the end-of-sequence token. A chat turn is closed as the template renders an earlier answer.
         tail = out[-1:] if (out and finish != "stop") or cut is not None else []
@@ -701,13 +742,21 @@ class Engine:
         res = dict(text=answer, finish_reason=finish, prompt_tokens=n_reused + len(new),
                    reused_tokens=n_reused, prefilled_tokens=len(new), completion_tokens=len(out),
                    prefill_s=round(t_pre, 3), decode_tok_s=round(len(out) / max(dt, 1e-9), 1),
+                   **self._times(t_end),
                    hit_rate=round(st["hit_rate"], 3), disk_reads_per_token=round(st["n_read"] / max(len(out), 1), 1),
                    skipped_per_token=round(st["dropped"] / max(len(out), 1), 1),
                    peak_gb=round(mx.get_peak_memory() / 1e9, 2))
         if self._spec_rounds is not None:  # tokens per verify call (with the end-of-sequence token, if any)
-            res["draft_rounds"] = self._spec_rounds
-            res["accepted_length"] = round((len(out) + (finish == "stop" and cut is None)) / max(self._spec_rounds, 1), 2)
+            res["draft_rounds"], res["draft_plain_tokens"] = self._spec_rounds, self._spec_plain_n  # fallback tokens
+            res["accepted_length"] = round((len(out) + (finish == "stop" and cut is None) - self._spec_plain_n)
+                                           / max(self._spec_rounds, 1), 2)
         return res
+
+    def _times(self, t_end):
+        """ttft_s: from the start of run() to the first generated token (encoding the text, prefill, the
+        first step); decode_s: from the first token to the end of decoding (the next tokens' steps)."""
+        t_first = self._t_first if self._t_first is not None else t_end
+        return dict(ttft_s=round(t_first - self._t_req, 4), decode_s=round(t_end - t_first, 4))
 
     def _run_draft(self, text, max_tokens, temperature, top_p, stop, on_text, *, top_k=0):
         """Speculative decoding with the DFlash2 draft. The generator keeps its own KV cache, so every request
@@ -737,6 +786,7 @@ class Engine:
                     prefilled_tokens=len(ids), completion_tokens=len(out),
                     prefill_s=round(t_first - t0, 3),  # prompt and first token
                     decode_tok_s=round(max(len(out) - 1, 0) / max(t1 - t_first, 1e-9), 1),
+                    **self._times(t1),
                     hit_rate=round(st["hit_rate"], 3), disk_reads_per_token=round(st["n_read"] / max(len(out), 1), 1),
                     skipped_per_token=round(st["dropped"] / max(len(out), 1), 1),
                     peak_gb=round(mx.get_peak_memory() / 1e9, 2))

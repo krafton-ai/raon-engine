@@ -1,13 +1,16 @@
-"""OpenAI-compatible HTTP server for Raon-1 mini with expert offload, or Gemma 4 / Qwen4 MoE in memory (one request at a time).
+"""OpenAI-compatible HTTP server for Raon-1 mini, Gemma 4 or Qwen4 MoE (one request at a time); the engine options are
+generate.py's (expert cache, draft, ...).
 
   python server.py --expert-cache-gb 8 --port 8080
+  python server.py --model mlx-community/Qwen4-35B-A3B-4bit-text --expert-cache-gb 8 --draft
   curl http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' \\
        -d '{"messages":[{"role":"user","content":"Hello"}],"max_tokens":200}'
 
 Endpoints (OpenAI API, as llama.cpp server / mlx_lm.server / vLLM): GET /v1/models, GET /health,
 POST /v1/chat/completions and POST /v1/completions (stream true/false; max_tokens, temperature, top_p, top_k, stop).
 Clients send the whole conversation each time; when it continues the previous one (same earlier messages and the
-previous answer unchanged), only the new messages are prefilled (like llama.cpp's prompt cache). Requests are served
+previous answer unchanged), only the new messages are prefilled (like llama.cpp's prompt cache; usage
+prompt_tokens_details.cached_tokens counts the reused tokens). Requests are served
 one after another (batch 1) by one worker thread that owns the model (MLX GPU streams belong to the thread that
 created them); HTTP threads hand requests to it and relay its output. One conversation is cached at a time.
 Use --experimental-batch to opt into request batching."""
@@ -15,9 +18,29 @@ import argparse, json, os, queue, subprocess, sys, threading, time, uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+def _raon_model(name):
+    """Whether --model is Raon-1 mini (the default), read from its config.json without importing MLX; a model whose
+    config is not on this Mac yet counts as Raon-1 mini only by its name."""
+    if name is None:
+        return True
+    try:
+        if Path(name).is_dir():
+            config = Path(name) / "config.json"
+        else:
+            from huggingface_hub import try_to_load_from_cache
+            config = try_to_load_from_cache(name, "config.json")
+            config = Path(config) if isinstance(config, str) else None
+        if config is not None and config.is_file():
+            return json.loads(config.read_text()).get("model_type") == "raon1_mini"
+    except (OSError, ValueError):
+        pass
+    return "raon" in name.lower()
+
+
 def _tune_metal_submission():
-    """Set draft submission thresholds before MLX snapshots its environment (measured on M4 Max; used on every
-    Apple silicon Mac)."""
+    """Set Raon-1 mini's draft submission thresholds before MLX snapshots its environment (tuned for its DFlash2
+    generator on M4 Max, used on every Apple silicon Mac; Gemma 4 and Qwen4 MoE keep MLX's defaults, as in
+    generate.py)."""
     ops, memory = "MLX_MAX_OPS_PER_BUFFER", "MLX_MAX_MB_PER_BUFFER"
     if sys.platform != "darwin" or ops in os.environ or memory in os.environ:
         return
@@ -36,7 +59,9 @@ def _tune_metal_submission():
 if __name__ == "__main__":
     bootstrap = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
     bootstrap.add_argument("--draft", action="store_true")
-    if bootstrap.parse_known_args()[0].draft:
+    bootstrap.add_argument("--model", default=None)
+    known = bootstrap.parse_known_args()[0]
+    if known.draft and _raon_model(known.model):
         _tune_metal_submission()
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -239,7 +264,8 @@ def make_handler(worker, default_max_tokens):
             rid = ("chatcmpl-" if is_chat else "cmpl-") + uuid.uuid4().hex[:24]
             created = int(time.time())
             usage = lambda r: {"prompt_tokens": r["prompt_tokens"], "completion_tokens": r["completion_tokens"],
-                               "total_tokens": r["prompt_tokens"] + r["completion_tokens"]}
+                               "total_tokens": r["prompt_tokens"] + r["completion_tokens"],
+                               "prompt_tokens_details": {"cached_tokens": r["reused_tokens"]}}
             out, cancel = worker.submit(is_chat, inp, gen)
             stream = bool(req.get("stream"))
             if stream:

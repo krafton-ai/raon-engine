@@ -3,12 +3,14 @@
   python generate.py --prompt "question"            # one answer and exit (default: 8 GiB expert cache)
   python generate.py                            # chat: the conversation is kept (only new text is prefilled)
   python generate.py --expert-cache-gb 6 --prompt "..."
+  python generate.py --model mlx-community/gemma-4-26b-a4b-it-4bit --expert-cache-gb 8 --draft
 
 Chat commands: /reset forgets the conversation, /exit (or an empty line) quits.
 First run downloads the model from Hugging Face (see engine.py REPO, 18.7 GB); the experts are read from it directly
 (no second copy). --model also takes Gemma 4 and Qwen4 MoE, which run fully in memory, or with their experts on disk
-when --expert-cache-gb is given. For an HTTP API use server.py.
-See README.md."""
+when --expert-cache-gb is given (--resident-tables, --cache-split and --draft apply to them too; --thinking switches
+thinking on through their chat template). For an HTTP API use server.py.
+See README.md and docs/usage.md."""
 import argparse, sys
 from pathlib import Path
 
@@ -50,9 +52,10 @@ def add_engine_args(ap):
                     help="Qwen4 MoE with --expert-cache-gb: keep the token embedding and the n-gram PLE tables in "
                          "memory (11.0 GiB more) instead of reading their rows from disk; same outputs")
     ap.add_argument("--cache-split", choices=CACHE_SPLITS, default=None,
-                    help="how the expert cache is split over the MoE layers: plan = more slots where misses "
-                         "weigh more (measured per cache size; Raon-1 mini's default); even = the same number per layer "
-                         "(the only choice for the other models)")
+                    help="how the expert cache is split over the MoE layers: plan (default) = more slots where "
+                         "misses weigh more, made per cache size from routing statistics (Raon-1 mini: every size; "
+                         "Gemma 4 26B-A4B: 4 and 8 GiB; Qwen4 35B-A3B: 4, 6, 8 and 10 GiB; other sizes even); "
+                         "even = the same number per layer")
     ap.add_argument("--prefill-chunk", type=nonneg(int), default=PREFILL_CHUNK, help="prompt tokens per prefill piece (0 = all at once)")
     ap.add_argument("--thinking", action="store_true", help="let the model think first (default off)")
     ap.add_argument("--prompt-mode", choices=PROMPT_MODES, default=None,
@@ -97,8 +100,10 @@ def engine_from(a):
 
 
 def show(r):
+    draft = f", {r['accepted_length']} per draft call" if r.get("accepted_length") else ""
     print(f"\n[prompt {r['prompt_tokens']} tok (reused {r['reused_tokens']}, prefilled {r['prefilled_tokens']} in "
-          f"{r['prefill_s']:.2f} s) | decode {r['completion_tokens']} tok {r['decode_tok_s']} tok/s | hit "
+          f"{r['prefill_s']:.2f} s, first token {r['ttft_s']:.2f} s) | decode {r['completion_tokens']} tok "
+          f"{r['decode_tok_s']} tok/s{draft} | hit "
           f"{r['hit_rate']}, disk reads {r['disk_reads_per_token']}/tok, skipped {r['skipped_per_token']}/tok | "
           f"peak {r['peak_gb']} GB]", file=sys.stderr)
 
