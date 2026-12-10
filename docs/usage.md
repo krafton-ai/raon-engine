@@ -95,9 +95,9 @@ venv/bin/python bench.py --model $Q --runs turbo:8,turbo:8:draft --repeat 3
 chat turn reuses the previous turn's KV cache with or without the draft. Like Raon-1 mini's draft it pauses where few
 proposals pass (after 4 calls, 32 to 256 tokens decoded plainly, then it drafts again; `RAON_FALLBACK_BELOW` sets the
 level, 0 = never). The draft pays off on code, math and repetitive answers; very short answers (Gemma 4 on KMMLU)
-end before it can pause and stay slower ([README speed table](../README.md#speed-of-gemma-4-and-qwen4-moe-on-m4-max)).
+end before it can pause and stay slower ([speed on M4 Max](other-models.md#speed-on-m4-max)).
 With `--expert-cache-gb` the draft lowers quality against the model in memory more than plain decoding does
-([README quality table](../README.md#quality-of-gemma-4-and-qwen4-moe-against-the-model-in-memory)); with an 8 GiB
+([quality table](other-models.md#quality-against-the-model-in-memory)); with an 8 GiB
 cache Qwen4 35B-A3B differs from the model in memory at about 1 token in 21 even without it.
 Raw completions (`/v1/completions`, `complete()`) of the instruction-tuned Gemma 4 package give poor text (mlx_lm's
 own generate does too); use chat.
@@ -194,7 +194,7 @@ Set `--decode-concurrency 1` for sequential decoding. The server also accepts `-
 - Gemma 4 and Qwen4 MoE with `--draft`: z-lab's DFlash draft (Gemma 4 26B-A4B) or RadixArk's DFlash2 draft (Qwen4
   35B-A3B) proposes tokens and the model checks 4 or 7 of them in one call; greedy requests only. Rejected rows leave
   the caches exactly, but a call of several rows rounds differently from one-row calls, so near-ties can break the
-  other way (README, Other models).
+  other way ([Gemma 4 and Qwen4 MoE](other-models.md#speculative-decoding)).
 - Gemma 4 and Qwen4 MoE: plain decoding submits the next token's step before reading the current token (same tokens
   and logits; off for Qwen4 MoE with its embedding tables on disk, on with `--resident-tables`). `RAON_PLAIN_PIPELINE=0`
   turns it off.
