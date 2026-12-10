@@ -1,12 +1,12 @@
 """Raon-1 mini on a small Mac: routed experts on disk, a user-sized expert cache in memory.
 
-  python generate.py --prompt "question"            # one answer and exit (default: 8 GiB expert cache)
-  python generate.py                            # chat: the conversation is kept (only new text is prefilled)
-  python generate.py --expert-cache-gb 6 --prompt "..."
+  python generate.py --model KRAFTON/Raon-1-mini-mlx --prompt "question"   # one answer and exit (8 GiB expert cache)
+  python generate.py --model KRAFTON/Raon-1-mini-mlx                       # chat: only new text is prefilled
+  python generate.py --model KRAFTON/Raon-1-mini-mlx --expert-cache-gb 6 --prompt "..."
   python generate.py --model mlx-community/gemma-4-26b-a4b-it-4bit --expert-cache-gb 8 --draft
 
 Chat commands: /reset forgets the conversation, /exit (or an empty line) quits.
-First run downloads the model from Hugging Face (see engine.py REPO, 18.7 GB); the experts are read from it directly
+--model is required. First run downloads the model from Hugging Face (Raon-1 mini: 18.7 GB); the experts are read from it directly
 (no second copy). --model also takes Gemma 4 and Qwen4 MoE, which run fully in memory, or with their experts on disk
 when --expert-cache-gb is given (--resident-tables, --cache-split and --draft apply to them too; --thinking switches
 thinking on through their chat template). For an HTTP API use server.py.
@@ -37,8 +37,9 @@ def positive_int(v):
 
 
 def add_engine_args(ap):
-    ap.add_argument("--model", default=REPO,
-                    help="Hugging Face repo id or a local model folder: Raon-1 mini (default), or Gemma 4 or Qwen4 MoE "
+    ap.add_argument("--model", required=True,
+                    help="Hugging Face repo id or a local model folder (required): Raon-1 mini (KRAFTON/Raon-1-mini-mlx), "
+                         "Gemma 4 (mlx-community/gemma-4-26b-a4b-it-4bit) or Qwen4 MoE (mlx-community/Qwen4-35B-A3B-4bit-text) "
                          "(fully in memory unless --expert-cache-gb is given; the head options are Raon-1 mini's, --draft "
                          "uses a public draft for these)")
     ap.add_argument("--revision", default=None, help=f"default: the pinned revision for Raon-1 mini ({REVISION[:8]}) and the default "

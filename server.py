@@ -1,7 +1,7 @@
 """OpenAI-compatible HTTP server for Raon-1 mini, Gemma 4 or Qwen4 MoE (one request at a time); the engine options are
 generate.py's (expert cache, draft, ...).
 
-  python server.py --expert-cache-gb 8 --port 8080
+  python server.py --model KRAFTON/Raon-1-mini-mlx --expert-cache-gb 8 --port 8080
   python server.py --model mlx-community/Qwen4-35B-A3B-4bit-text --expert-cache-gb 8 --draft
   curl http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' \\
        -d '{"messages":[{"role":"user","content":"Hello"}],"max_tokens":200}'
@@ -19,7 +19,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 def _raon_model(name):
-    """Whether --model is Raon-1 mini (the default), read from its config.json without importing MLX; a model whose
+    """Whether --model is Raon-1 mini, read from its config.json without importing MLX; a model whose
     config is not on this Mac yet counts as Raon-1 mini only by its name."""
     if name is None:
         return True

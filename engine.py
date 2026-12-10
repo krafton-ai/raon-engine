@@ -24,7 +24,7 @@ from offload import Offload
 import specdec
 
 __version__ = "0.1.0"
-REPO, REVISION, EFFORTS = adapter.REPO, adapter.REVISION, adapter.EFFORTS  # Raon-1 mini, the default model
+REPO, REVISION, EFFORTS = adapter.REPO, adapter.REVISION, adapter.EFFORTS  # Raon-1 mini
 CACHE_GB = tuple(sorted(adapter.TURBO_CACHE_PLANS))  # expert cache sizes in GiB
 eval_cache_per_layer = adapter.eval_cache_per_layer
 RAON_ONLY = ("draft", "two_stage_head", "draft_packed_codebooks", "draft_request_consensus", "retired_slot_reads",
@@ -142,7 +142,7 @@ class Engine:
     prompt_mode defaults to pool for Raon-1 mini and scratch for the others; cache_split to plan ("even": the same
     number of slots in every layer)."""
 
-    def __init__(self, model=REPO, revision=None, expert_cache_gb=None, prefill_chunk=PREFILL_CHUNK,
+    def __init__(self, model, revision=None, expert_cache_gb=None, prefill_chunk=PREFILL_CHUNK,
                  enable_thinking=False, fill=True, reasoning_effort=None, two_stage_head=False, draft=False,
                  prompt_mode=None, prompt_cache_gb=PROMPT_CACHE_GB, cache_split=None, draft_packed_codebooks=None,
                  draft_request_consensus=False, retired_slot_reads=False, metal_greedy_head=False,

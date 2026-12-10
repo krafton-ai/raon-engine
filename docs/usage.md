@@ -23,8 +23,8 @@ venv/bin/python generate.py --model models/Raon-1-mini-mlx --two-stage-head --dr
 ### Command line
 
 ```bash
-venv/bin/python generate.py --prompt "Write the Fibonacci sequence in Python"   # one answer
-venv/bin/python generate.py --expert-cache-gb 6 --reasoning-effort low            # chat, smaller cache
+venv/bin/python generate.py --model KRAFTON/Raon-1-mini-mlx --prompt "Write the Fibonacci sequence in Python"   # one answer
+venv/bin/python generate.py --model KRAFTON/Raon-1-mini-mlx --expert-cache-gb 6 --reasoning-effort low            # chat, smaller cache
 ```
 
 In chat, `/reset` starts a new conversation and `/exit` (or an empty line) quits.
@@ -39,7 +39,7 @@ import sys
 sys.path.insert(0, "/path/to/raon-engine")
 from engine import Engine
 
-eng = Engine(expert_cache_gb=8)                        # downloads the model if needed
+eng = Engine(model="KRAFTON/Raon-1-mini-mlx", expert_cache_gb=8)  # downloads the model if needed
 r = eng.chat([{"role": "user", "content": "Name three colors."}], max_tokens=256)
 print(r["text"], r["decode_tok_s"], r["peak_gb"])
 eng.close()
@@ -54,7 +54,7 @@ draft=True, resident_tables=..., cache_split=..., enable_thinking=...)` takes th
 ### OpenAI-compatible server
 
 ```bash
-venv/bin/python server.py --port 8080 --expert-cache-gb 8
+venv/bin/python server.py --model KRAFTON/Raon-1-mini-mlx --port 8080 --expert-cache-gb 8
 curl http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' \
      -d '{"messages":[{"role":"user","content":"Hello"}],"max_tokens":200,"reasoning_effort":"low"}'
 ```
@@ -105,7 +105,7 @@ own generate does too); use chat.
 ### Benchmark
 
 ```bash
-venv/bin/python bench.py                                              # Raon-1 mini: turbo:8 turbo:4 resident
+venv/bin/python bench.py --model KRAFTON/Raon-1-mini-mlx  # Raon-1 mini: turbo:8 turbo:4 resident
 venv/bin/python bench.py --model mlx-community/gemma-4-26b-a4b-it-4bit \
     --runs resident,resident:draft,turbo:8,turbo:8:draft --repeat 3 \
     --prompts bench_prompts.jsonl,bench_structured.jsonl
@@ -142,7 +142,7 @@ JOINED` (a later folder's setting and repeat replaces the earlier one).
 | `--prompt-cache-gb` | 0.25 | Raon-1 mini with `--draft`: freed buffers MLX may keep while a prompt is processed (more = slightly faster long prompts, more memory) |
 | `--resident-tables` | off | Qwen4 MoE with `--expert-cache-gb`: keep the token embedding and the n-gram PLE tables in memory (11.0 GiB more) instead of reading their rows from the model files; same outputs |
 | `--cache-split` | plan | `even`: the same number of cache slots in every layer (Gemma 4 26B-A4B has plans for 4 and 8 GiB, Qwen4 35B-A3B for 4, 6, 8 and 10 GiB; their other sizes are even) |
-| `--model`, `--revision` | Raon-1 mini, its tested revision | model location: a Hugging Face repo id or a local folder of Raon-1 mini, Gemma 4 or Qwen4 MoE; Raon-1 mini and the default Gemma 4 and Qwen4 repos are pinned, another repo defaults to its latest revision |
+| `--model` (required), `--revision` | none, the tested revision | model location: a Hugging Face repo id or a local folder of Raon-1 mini, Gemma 4 or Qwen4 MoE; Raon-1 mini and the default Gemma 4 and Qwen4 repos are pinned, another repo defaults to its latest revision |
 | `--prompt`, `--system` | | `generate.py`: one question and exit; a system message |
 | `--host`, `--port` | 127.0.0.1, 8080 | `server.py` |
 | `--experimental-batch` | off | `server.py` |
@@ -154,7 +154,7 @@ thinks, so it shows when thinking is on.
 ### Experimental batching
 
 ```sh
-venv/bin/python server.py --expert-cache-gb 8 --experimental-batch --decode-concurrency 4
+venv/bin/python server.py --model KRAFTON/Raon-1-mini-mlx --expert-cache-gb 8 --experimental-batch --decode-concurrency 4
 ```
 
 The worker groups eligible requests that arrive within a 10 ms window, up to the configured cap
@@ -237,7 +237,7 @@ Build it with the Python environment that runs Raon Engine and a nanobind source
 
 ```sh
 PYTHON="$VIRTUAL_ENV/bin/python" NANOBIND_SOURCE=/path/to/nanobind bash native/greedy_head/build.sh
-python generate.py --draft --metal-greedy-head --max-tokens 300
+python generate.py --model KRAFTON/Raon-1-mini-mlx --draft --metal-greedy-head --max-tokens 300
 ```
 
 The same flag works in `server.py`. For greedy prompts longer than the DFlash2 window, the kernel checks
@@ -254,7 +254,7 @@ native extension and create the packed file from the local checkpoint.
 ```sh
 PYTHON="$VIRTUAL_ENV/bin/python" NANOBIND_SOURCE=/path/to/nanobind bash native/partitioned_head/build.sh
 python tools/pack_partitioned_head.py /path/to/Raon-1-mini-mlx /path/to/output-head.safetensors
-python generate.py --draft --partitioned-head /path/to/output-head.safetensors --max-tokens 300
+python generate.py --model KRAFTON/Raon-1-mini-mlx --draft --partitioned-head /path/to/output-head.safetensors --max-tokens 300
 ```
 
 The flag also works in `server.py` and is mutually exclusive with `--metal-greedy-head`.

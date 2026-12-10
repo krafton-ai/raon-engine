@@ -65,7 +65,7 @@ class WorkerTests(unittest.TestCase):
 class BatchCLIOptionsTests(unittest.TestCase):
     def test_concurrency_aliases(self):
         for option in ("--decode-concurrency", "--max-num-seqs", "--max-batch-size"):
-            with self.subTest(option=option), patch.object(sys, "argv", ["server.py", option, "4"]):
+            with self.subTest(option=option), patch.object(sys, "argv", ["server.py", "--model", "KRAFTON/Raon-1-mini-mlx", option, "4"]):
                 with patch.object(server, "Worker", side_effect=RuntimeError("after parsing")) as worker:
                     with self.assertRaisesRegex(RuntimeError, "after parsing"):
                         server.main()

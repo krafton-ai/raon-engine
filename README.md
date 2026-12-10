@@ -29,18 +29,36 @@ GSM8K and **−2.1 points** on LiveCodeBench v6.
 
 ## Quick start
 
-Use an Apple silicon Mac, Python 3.13 and about 19 GB of free disk. The first run downloads the model.
+Use an Apple silicon Mac and Python 3.13. `--model` is required; the first run downloads the model
+(see [Supported models](#supported-models) for the download size).
 
 ```bash
 git clone https://github.com/krafton-ai/raon-engine && cd raon-engine
 ./install.sh
-venv/bin/python generate.py --expert-cache-gb 7
+```
+
+Raon-1 mini:
+
+```bash
+venv/bin/python generate.py --model KRAFTON/Raon-1-mini-mlx --expert-cache-gb 7
+```
+
+Gemma 4 26B-A4B:
+
+```bash
+venv/bin/python generate.py --model mlx-community/gemma-4-26b-a4b-it-4bit --expert-cache-gb 8 --draft
+```
+
+Qwen4 35B-A3B:
+
+```bash
+venv/bin/python generate.py --model mlx-community/Qwen4-35B-A3B-4bit-text --expert-cache-gb 8 --draft
 ```
 
 For the 8 GiB M4 Max setup above, run:
 
 ```bash
-venv/bin/python generate.py --expert-cache-gb 8 --two-stage-head --draft --prompt-cache-gb 0.25
+venv/bin/python generate.py --model KRAFTON/Raon-1-mini-mlx --expert-cache-gb 8 --two-stage-head --draft --prompt-cache-gb 0.25
 ```
 
 [CLI options, Python API and OpenAI-compatible server](docs/usage.md)
@@ -48,7 +66,7 @@ venv/bin/python generate.py --expert-cache-gb 8 --two-stage-head --draft --promp
 ### Experimental server batching
 
 ```sh
-venv/bin/python server.py --experimental-batch --decode-concurrency 4
+venv/bin/python server.py --model KRAFTON/Raon-1-mini-mlx --experimental-batch --decode-concurrency 4
 ```
 
 The server defaults to Batch 1. The flag groups compatible greedy requests up to the configured cap

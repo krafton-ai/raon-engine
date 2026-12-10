@@ -5,7 +5,7 @@
 Experimental batching is off by default. Start the server with the standard head and DFlash2 disabled:
 
 ```sh
-venv/bin/python server.py --expert-cache-gb 8 --experimental-batch --decode-concurrency 4
+venv/bin/python server.py --model KRAFTON/Raon-1-mini-mlx --expert-cache-gb 8 --experimental-batch --decode-concurrency 4
 ```
 
 The worker collects compatible requests for up to 10 ms. The cap accepts 1–8 and defaults to 8. A cap of 1 runs requests sequentially.

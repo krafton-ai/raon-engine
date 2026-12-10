@@ -1,7 +1,7 @@
 """Speed benchmark: 32 prompts (8 domains x 4, tokenized with the chat template) in one process per setting.
 
-  python bench.py                                  # default runs: turbo:8 turbo:4 resident
-  python bench.py --runs turbo:8,turbo:6 --out results-mymac
+  python bench.py --model KRAFTON/Raon-1-mini-mlx   # default runs: turbo:8 turbo:4 resident
+  python bench.py --model KRAFTON/Raon-1-mini-mlx --runs turbo:8,turbo:6 --out results-mymac
   run = turbo:GiB[:flag...] or resident[:flag...]; flags: head, draft, scratch (prompt mode), even (cache split)
   python bench.py --model mlx-community/gemma-4-26b-a4b-it-4bit --runs resident,turbo:8,turbo:8:draft --repeat 3
 
@@ -542,7 +542,7 @@ def main():
     ap.add_argument("--prompts", default=str(HERE / "bench_prompts.jsonl"),
                     help="comma list of prompt files (JSON lines: id; Raon-1 mini: input_ids with the chat template "
                          "applied, max_new; Gemma 4 and Qwen4 MoE: user, the user message)")
-    ap.add_argument("--model", default=None, help="Hugging Face repo id or local folder (default: as generate.py)")
+    ap.add_argument("--model", default=None, help="Hugging Face repo id or local folder (required, as for generate.py)")
     ap.add_argument("--max-new", type=int, default=None,
                     help="Gemma 4 and Qwen4 MoE: new tokens per prompt (default 256; Raon-1 mini: the file's max_new)")
     ap.add_argument("--repeat", type=int, default=1, help="Gemma 4 and Qwen4 MoE: processes per setting (default 1)")
@@ -575,8 +575,10 @@ def main():
         return resummarize(a.summarize.split(","), Path(a.out))
     if a.one:
         return one(a)
+    if not a.model:
+        ap.error("--model is required (e.g. KRAFTON/Raon-1-mini-mlx)")
     import adapters, engine
-    model = a.model or engine.REPO
+    model = a.model
     ad = adapters.for_model(model)
     pkg = engine.model_dir(model, ad.REVISION if model.lower() == ad.REPO.lower() else None, ad)
     if not ad.OFFLOAD:
