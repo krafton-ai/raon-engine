@@ -39,6 +39,11 @@ def validate_top_k(top_k):
         raise ValueError(f"top_k must be an integer between 0 and {MAX_TOP_K}")
 
 
+def validate_seed(seed):
+    if seed is not None and (type(seed) is not int or not 0 <= seed < 2**63):
+        raise ValueError("seed must be an integer between 0 and 2**63 - 1")
+
+
 def model_dir(name, revision, ad=adapter):
     if Path(name).is_dir():
         return str(Path(name).resolve())
@@ -368,23 +373,28 @@ class Engine:
             mx.clear_cache()
 
     def _run(self, text, chat=True, max_tokens=1024, temperature=0.0, top_p=1.0, stop=None, on_text=None, *, top_k=0,
-             snapshot_at=None):
+             seed=None, snapshot_at=None):
         """Generate after `text`. If `text` starts with the text already in the KV cache, only the rest is prefilled;
         otherwise the cache is rebuilt. on_text(str) receives decoded pieces as they come. `stop`: list of strings
         that end the answer (not included). `snapshot_at`: a character offset in `text` (chat() passes where the
         generation prompt starts); a model whose cache cannot always be cut back keeps a copy of the cache there, so a
         later turn that renders this turn differently still reuses the conversation before it.
+        `seed`: a sampled request draws from this seed, so the same seed and the same earlier requests give the same
+        answer (the expert cache of an offloaded model depends on the earlier requests). None: random.
         Returns dict(text, finish_reason, token counts, timings, offload stats)."""
         if not isinstance(max_tokens, int) or max_tokens < 1:
             raise ValueError(f"max_tokens must be an integer >= 1, got {max_tokens!r}")
         validate_top_k(top_k)
+        validate_seed(seed)
         if not text:
             raise ValueError("empty input")
         stop = [x for x in (stop or []) if x]
         mx.reset_peak_memory()
         self._t_req, self._t_first = time.perf_counter(), None
+        if seed is not None:
+            mx.random.seed(seed)
         if self.gen is not None:
-            return self._run_draft(text, max_tokens, temperature, top_p, stop, on_text, top_k=top_k)
+            return self._run_draft(text, max_tokens, temperature, top_p, stop, on_text, top_k=top_k, seed=seed)
         if self.cache_text and text.startswith(self.cache_text):
             new, k = self._split_ids(text, len(self.cache_text), snapshot_at)
         else:
@@ -766,13 +776,13 @@ class Engine:
         t_first = self._t_first if self._t_first is not None else t_end
         return dict(ttft_s=round(t_first - self._t_req, 4), decode_s=round(t_end - t_first, 4))
 
-    def _run_draft(self, text, max_tokens, temperature, top_p, stop, on_text, *, top_k=0):
+    def _run_draft(self, text, max_tokens, temperature, top_p, stop, on_text, *, top_k=0, seed=None):
         """Speculative decoding with the DFlash2 draft. The generator keeps its own KV cache, so every request
         processes its whole prompt (no reuse of the previous turn)."""
         ids = self.encode(text)
         self.reset()
         self.off.reset_stats()
-        sampling = adapter.sampling(self.G, temperature, top_p, top_k=top_k)
+        sampling = adapter.sampling(self.G, temperature, top_p, top_k=top_k, seed=seed)  # no seed: a random key
         t0 = time.perf_counter()
         first = []
 

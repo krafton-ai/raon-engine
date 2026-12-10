@@ -252,8 +252,8 @@ def greedy(G, logits):
     return int(G["_greedy_row"](logits).item())
 
 
-def sampling(G, temperature=0.0, top_p=1.0, *, top_k=0):
-    return G["SamplingParams"](temperature=temperature, top_p=top_p, top_k=top_k)
+def sampling(G, temperature=0.0, top_p=1.0, *, top_k=0, seed=None):
+    return G["SamplingParams"](temperature=temperature, top_p=top_p, top_k=top_k, seed=seed)
 
 
 def head_request(G, model, sampling_params):

@@ -16,7 +16,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from engine import CACHE_GB, EFFORTS, PREFILL_CHUNK, PROMPT_CACHE_GB, REPO, REVISION, Engine
-from engine import validate_top_k
+from engine import validate_seed, validate_top_k
 from offload import CACHE_SPLITS, PROMPT_MODES
 
 
@@ -118,9 +118,11 @@ def main():
     ap.add_argument("--temperature", type=float, default=0.0)
     ap.add_argument("--top-p", type=float, default=1.0)
     ap.add_argument("--top-k", type=int, default=0, help="limit sampling to the top k tokens (0 disables the limit)")
+    ap.add_argument("--seed", type=int, default=None, help="sampling seed (default: random)")
     a = ap.parse_args()
     try:
         validate_top_k(a.top_k)
+        validate_seed(a.seed)
     except ValueError as e:
         ap.error(str(e))
     try:
@@ -129,7 +131,7 @@ def main():
         sys.exit(f"error: {e}")
     out = lambda s: print(s, end="", flush=True)
     base = [{"role": "system", "content": a.system}] if a.system else []
-    gen = dict(max_tokens=a.max_tokens, temperature=a.temperature, top_p=a.top_p, top_k=a.top_k, on_text=out)
+    gen = dict(max_tokens=a.max_tokens, temperature=a.temperature, top_p=a.top_p, top_k=a.top_k, seed=a.seed, on_text=out)
     if a.prompt is not None:
         show(eng.chat(base + [{"role": "user", "content": a.prompt}], **gen))
         return

@@ -65,7 +65,7 @@ if __name__ == "__main__":
         _tune_metal_submission()
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from engine import effort_error, validate_top_k
+from engine import effort_error, validate_seed, validate_top_k
 from generate import add_engine_args, engine_from, positive_int
 
 MODEL_ID = "raon-1-mini"  # replaced by the loaded model's id
@@ -246,8 +246,10 @@ def make_handler(worker, default_max_tokens):
                     raise ValueError("max_tokens must be an integer >= 1")
                 top_k = req.get("top_k", 0)
                 validate_top_k(top_k)
+                seed = req.get("seed")
+                validate_seed(seed)
                 gen = dict(max_tokens=max_tokens, temperature=float(req.get("temperature") or 0.0),
-                           top_p=float(req.get("top_p") or 1.0), top_k=top_k, stop=stop)
+                           top_p=float(req.get("top_p") or 1.0), top_k=top_k, seed=seed, stop=stop)
                 effort = req.get("reasoning_effort") or (req.get("chat_template_kwargs") or {}).get("reasoning_effort")
                 if effort is not None:
                     if effort not in EFFORTS:
