@@ -88,7 +88,7 @@ venv/bin/python bench.py --model $Q --runs turbo:8,turbo:8:draft --repeat 3
 | `--draft` | z-lab DFlash draft, 4 proposals checked per call; pauses below 3.0 tokens per call | RadixArk DFlash2 draft, 7 checked per call; pauses below 2.5 |
 | `--thinking` / `chat_template_kwargs.enable_thinking` | the template's thinking switch; the thought channel (`<\|channel>thought ...`) is part of the answer text | the template's switch (system line "Reasoning effort is set to high", generation prompt ends with `<think>`); the thinking up to `</think>` is part of the answer text |
 | `--reasoning-effort` | `none` only (thinking off) | `none` only |
-| `--experimental-batch`, `--two-stage-head`, `--prompt-mode pool`, `--prompt-cache-gb`, `--sampled-draft-reentry`, `--draft-packed-codebooks`, `--draft-request-consensus`, `--early-expert-reads`, `--metal-greedy-head`, `--partitioned-head` | Raon-1 mini only | Raon-1 mini only |
+| `--experimental-batch`, `--two-stage-head`, `--prompt-mode pool`, `--prompt-cache-gb`, `--sampled-draft-reentry`, `--relaxed-acceptance`, `--draft-packed-codebooks`, `--draft-request-consensus`, `--early-expert-reads`, `--metal-greedy-head`, `--partitioned-head` | Raon-1 mini only | Raon-1 mini only |
 | `RAON_PLAIN_PIPELINE=0` | turns the decode pipeline off | turns it off (it is off anyway with the tables on disk) |
 
 `--draft` applies to greedy requests (temperature 0); a sampled request decodes plainly with the same engine. A new
@@ -132,6 +132,7 @@ JOINED` (a later folder's setting and repeat replaces the earlier one).
 | `--two-stage-head` | off | output head in two stages ([Faster decoding](#faster-decoding)) |
 | `--draft` | off | speculative decoding: Raon-1 mini with its DFlash2 draft; Gemma 4 26B-A4B and Qwen4 35B-A3B with a public draft, greedy requests only ([Faster decoding](#faster-decoding)) |
 | `--sampled-draft-reentry` | off | resume DFlash2 sooner after partial acceptance during sampling. Requires `--draft` |
+| `--relaxed-acceptance` | off | sampled requests with `--draft`: also accept a draft token the model gives probability ≥ TAU (e.g. 0.2). Outputs no longer follow the model's sampling distribution exactly; quality not yet measured. Requires `--draft` |
 | `--draft-packed-codebooks` | unset | directory of lossless DFlash2 codebooks |
 | `--reasoning-effort` | model default (`high`) | `none`, `low`, `medium`, `high`, `xhigh`, `max` (Gemma 4, Qwen4 MoE: `none` only) |
 | `--thinking` | off | let the model think first (Gemma 4, Qwen4 MoE: their chat template's thinking switch) |
@@ -188,6 +189,7 @@ Set `--decode-concurrency 1` for sequential decoding. The server also accepts `-
   For example, pass `--draft --two-stage-head --temperature 0.6 --top-k 20 --top-p 0.95`.
 - Both help most on structured or repetitive answers (code, JSON, tables, lists).
 - `--sampled-draft-reentry` shortens a sampled fallback chunk when recent DFlash2 proposals were accepted.
+- `--relaxed-acceptance TAU` (experimental) accepts more sampled draft tokens: a proposed token is kept when the usual test passes or when the model's probability for it is at least TAU. More tokens per check (about +0.29 at TAU 0.2 on recorded rounds), but the output distribution leans toward the draft's choices; on 32 sampled bench prompts the decode speed change was +4.5 tok/s [−10.3, +19.2] (95% CI), not separable from noise.
   This can change token sequences for a fixed seed. The expert cache stays warm across requests, so a changed
   sampled response can also affect the output of a later request. In the Python API, pass
   `sampled_draft_reentry=True` to `Engine` with `draft=True`.

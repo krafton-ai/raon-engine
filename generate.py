@@ -75,6 +75,9 @@ def add_engine_args(ap):
                          "requests only (downloaded on first use)")
     ap.add_argument("--draft-packed-codebooks", metavar="DIRECTORY",
                     help="use lossless compressed DFlash2 weights with --draft")
+    ap.add_argument("--relaxed-acceptance", type=float, default=None, metavar="TAU",
+                    help="Raon-1 mini with --draft, sampled requests: also accept a proposed token whose probability is "
+                         "at least TAU (e.g. 0.2). Faster, but changes the output distribution (less exact)")
     ap.add_argument("--sampled-draft-reentry", action="store_true",
                     help="resume DFlash2 earlier after partial acceptance in sampled generation; same-seed output may change")
     ap.add_argument("--draft-request-consensus", action="store_true",
@@ -97,7 +100,8 @@ def engine_from(a):
                   prompt_mode=a.prompt_mode, cache_split=a.cache_split, draft_packed_codebooks=a.draft_packed_codebooks,
                   draft_request_consensus=a.draft_request_consensus, retired_slot_reads=a.retired_slot_reads,
                   metal_greedy_head=a.metal_greedy_head, partitioned_head=a.partitioned_head,
-                  sampled_draft_reentry=a.sampled_draft_reentry, resident_tables=a.resident_tables)
+                  sampled_draft_reentry=a.sampled_draft_reentry, resident_tables=a.resident_tables,
+                  relaxed_acceptance=a.relaxed_acceptance)
 
 
 def show(r):

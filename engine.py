@@ -28,7 +28,7 @@ REPO, REVISION, EFFORTS = adapter.REPO, adapter.REVISION, adapter.EFFORTS  # Rao
 CACHE_GB = tuple(sorted(adapter.TURBO_CACHE_PLANS))  # expert cache sizes in GiB
 eval_cache_per_layer = adapter.eval_cache_per_layer
 RAON_ONLY = ("draft", "two_stage_head", "draft_packed_codebooks", "draft_request_consensus", "retired_slot_reads",
-             "metal_greedy_head", "partitioned_head", "sampled_draft_reentry")
+             "metal_greedy_head", "partitioned_head", "sampled_draft_reentry", "relaxed_acceptance")
 PREFILL_CHUNK = 8192
 PROMPT_CACHE_GB = 0.25  # with --draft: freed MLX buffers kept while a prompt is processed (the package's own cap is 4)
 MAX_TOP_K = 64
@@ -78,6 +78,30 @@ def undo_step(marks):
             c.trim(1)
         else:
             c.cache[:] = arrays
+
+
+def held(text, stop):
+    """How many characters at the end of text could still begin a stop string (to be held back from streaming)."""
+    for k in range(min(len(text), max((len(x) for x in stop), default=1) - 1), 0, -1):
+        tail = text[-k:]
+        if any(x.startswith(tail) for x in stop):
+            return k
+    return 0
+
+
+def incremental_decoder(tok):
+    """A function id -> new text (None while a character is incomplete) for a byte-level tokenizer whose decode adds
+    nothing (no space clean-up), whose pieces then join to the same text as decode; None for other tokenizers."""
+    try:
+        from tokenizers.decoders import ByteLevel, DecodeStream
+    except ImportError:
+        return None
+    backend = getattr(tok, "backend_tokenizer", None) or getattr(getattr(tok, "_tokenizer", None), "backend_tokenizer", None)
+    hf = getattr(tok, "_tokenizer", tok)
+    if getattr(hf, "clean_up_tokenization_spaces", None) is not False or not isinstance(getattr(backend, "decoder", None), ByteLevel):
+        return None
+    stream = DecodeStream(skip_special_tokens=False)
+    return lambda token: stream.step(backend, token)
 
 
 class Resident:
@@ -146,7 +170,7 @@ class Engine:
                  enable_thinking=False, fill=True, reasoning_effort=None, two_stage_head=False, draft=False,
                  prompt_mode=None, prompt_cache_gb=PROMPT_CACHE_GB, cache_split=None, draft_packed_codebooks=None,
                  draft_request_consensus=False, retired_slot_reads=False, metal_greedy_head=False,
-                 partitioned_head=None, sampled_draft_reentry=False, resident_tables=False):
+                 partitioned_head=None, sampled_draft_reentry=False, resident_tables=False, relaxed_acceptance=None):
         self.ad = ad = adapters.for_model(model, revision)
         if ad.OFFLOAD:  # Raon-1 mini
             expert_cache_gb = 8 if expert_cache_gb is None else expert_cache_gb
@@ -170,10 +194,12 @@ class Engine:
                          two_stage_head=two_stage_head, draft_packed_codebooks=draft_packed_codebooks,
                          draft_request_consensus=draft_request_consensus, retired_slot_reads=retired_slot_reads,
                          metal_greedy_head=metal_greedy_head, partitioned_head=partitioned_head,
-                         sampled_draft_reentry=sampled_draft_reentry)
+                         sampled_draft_reentry=sampled_draft_reentry, relaxed_acceptance=relaxed_acceptance)
             used = [k for k in RAON_ONLY if given[k] not in (None, False)]
             if used:
                 raise ValueError(f"{', '.join(used)}: only for {adapter.NAME}, not {ad.NAME}")
+        if relaxed_acceptance is not None and not draft:
+            raise ValueError("relaxed acceptance requires draft decoding")
         if sampled_draft_reentry and not draft:
             raise ValueError("sampled draft reentry requires draft decoding")
         if draft_request_consensus and draft_packed_codebooks is None:
@@ -276,6 +302,10 @@ class Engine:
             from adapters.draft_fallback_reentry import use_recent_acceptance_reentry
 
             use_recent_acceptance_reentry(self.gen)
+        if relaxed_acceptance is not None:  # opt-in: sampled requests only, changes the output distribution
+            from adapters.relaxed_acceptance import use_relaxed_acceptance
+
+            use_relaxed_acceptance(self.gen, self.G, relaxed_acceptance)
         if retired_slot_reads and self.disk_embedding:
             from adapters.verify_retired_slots import use_retired_slot_reads
 
@@ -288,6 +318,10 @@ class Engine:
             from adapters.draft_resume import PromptMark
 
             self.prompt_mark = PromptMark(self.gen)
+        if ad.OFFLOAD and os.environ.get("RAON_ATTENTION_SUBMIT", "1") != "0":
+            from adapters.attention_submit import use_attention_submit
+
+            use_attention_submit(self.G)  # plain decoding only (see _tokens); RAON_ATTENTION_SUBMIT=0: off
         self.eos = set(self.tok.eos_token_ids)
         self._check_effort(reasoning_effort)
         self.end_of_turn = ad.end_of_turn(self.tok)
@@ -551,20 +585,26 @@ class Engine:
         if self.spec is not None and sampler is None:
             yield from self._tokens_spec(first, max_tokens)
             return
-        if self._pipeline_ok():
-            yield from self._tokens_pipelined(first, max_tokens, sampler)
-            return
-        y = first
-        for _ in range(max_tokens):
-            lg = self.model(mx.array([[y]]), cache=self.cache)[0, -1]
-            if sampler is None:
-                y = self.ad.greedy(self.G, lg)
-            else:
-                lp = lg.astype(mx.float32)
-                y = int(sampler((lp - mx.logsumexp(lp, axis=-1, keepdims=True))[None]).item())
-            if self.off.plain_decode:
-                self.off.complete_plain_token()
-            yield y
+        from adapters.attention_submit import ACTIVE
+
+        ACTIVE[0] = self.ad.OFFLOAD
+        try:
+            if self._pipeline_ok():
+                yield from self._tokens_pipelined(first, max_tokens, sampler)
+                return
+            y = first
+            for _ in range(max_tokens):
+                lg = self.model(mx.array([[y]]), cache=self.cache)[0, -1]
+                if sampler is None:
+                    y = self.ad.greedy(self.G, lg)
+                else:
+                    lp = lg.astype(mx.float32)
+                    y = int(sampler((lp - mx.logsumexp(lp, axis=-1, keepdims=True))[None]).item())
+                if self.off.plain_decode:
+                    self.off.complete_plain_token()
+                yield y
+        finally:
+            ACTIVE[0] = False
 
     def _pipeline_ok(self):
         """Gemma 4 and Qwen4 MoE: on unless RAON_PLAIN_PIPELINE=0, except Qwen4 MoE with its embedding tables on disk:
@@ -748,9 +788,13 @@ class Engine:
 
     def _collect(self, tokens, stop, on_text):
         """Consume generated ids up to an end-of-sequence token or a stop string, streaming text to on_text.
-        Returns (ids without the end token, finish_reason, cut position or None, full text, answer)."""
-        out, finish, shown, cut = [], "length", "", None
-        hold = max((len(x) for x in stop), default=1) - 1  # a stop string may still be completing: hold its length back
+        Returns (ids without the end token, finish_reason, cut position or None, full text, answer).
+        The text grows by each token's piece (a byte-level tokenizer's stream decoder) instead of decoding every id
+        again at every token; other tokenizers decode the whole output each time. Only the end of the text that could
+        still become a stop string is held back."""
+        out, finish, shown, cut, s = [], "length", "", None, ""
+        step = incremental_decoder(self.tok) if stop or on_text else None
+        longest = max((len(x) for x in stop), default=0)
         for y in tokens:
             if self._t_first is None:
                 self._t_first = time.perf_counter()
@@ -758,19 +802,29 @@ class Engine:
                 finish = "stop"
                 break
             out.append(y)
-            if stop or on_text:
-                s = self.tok.decode(out)
-                hit = min((s.find(x) for x in stop if x in s), default=-1)
-                if hit >= 0:
-                    cut, finish = hit, "stop"
-                    s = s[:hit]
-                if cut is None and hold:
-                    s = s[:len(s) - hold]
-                if on_text and not s.endswith("\ufffd") and len(s) > len(shown) and s.startswith(shown):
-                    on_text(s[len(shown):])
-                    shown = s
-                if cut is not None:
-                    break
+            if not (stop or on_text):
+                continue
+            before = len(s)
+            if step is not None:
+                try:
+                    piece = step(y)
+                except Exception:  # e.g. an id the stream decoder does not take: decode everything from here on
+                    step, before = None, 0
+                else:
+                    s += piece or ""  # None: the token ends inside a character
+            if step is None:
+                s, before = self.tok.decode(out), 0
+            start = max(0, before - longest + 1)
+            hit = min((i for i in (s.find(x, start) for x in stop) if i >= 0), default=-1)
+            if hit >= 0:
+                cut, finish = hit, "stop"
+            if on_text:
+                ready = s[:hit] if hit >= 0 else s[:len(s) - held(s, stop)]
+                if not ready.endswith("\ufffd") and len(ready) > len(shown) and ready.startswith(shown):
+                    on_text(ready[len(shown):])
+                    shown = ready
+            if cut is not None:
+                break
         full = self.tok.decode(out)
         answer = full if cut is None else full[:cut]
         if on_text and len(answer) > len(shown) and answer.startswith(shown):
