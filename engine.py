@@ -28,7 +28,7 @@ REPO, REVISION, EFFORTS = adapter.REPO, adapter.REVISION, adapter.EFFORTS  # Rao
 CACHE_GB = tuple(sorted(adapter.TURBO_CACHE_PLANS))  # expert cache sizes in GiB
 eval_cache_per_layer = adapter.eval_cache_per_layer
 RAON_ONLY = ("draft", "two_stage_head", "draft_packed_codebooks", "draft_request_consensus", "retired_slot_reads",
-             "metal_greedy_head", "partitioned_head", "sampled_draft_reentry")
+             "metal_greedy_head", "partitioned_head", "sampled_draft_reentry", "relaxed_acceptance")
 PREFILL_CHUNK = 8192
 PROMPT_CACHE_GB = 0.25  # with --draft: freed MLX buffers kept while a prompt is processed (the package's own cap is 4)
 MAX_TOP_K = 64
@@ -170,7 +170,7 @@ class Engine:
                  enable_thinking=False, fill=True, reasoning_effort=None, two_stage_head=False, draft=False,
                  prompt_mode=None, prompt_cache_gb=PROMPT_CACHE_GB, cache_split=None, draft_packed_codebooks=None,
                  draft_request_consensus=False, retired_slot_reads=False, metal_greedy_head=False,
-                 partitioned_head=None, sampled_draft_reentry=False, resident_tables=False):
+                 partitioned_head=None, sampled_draft_reentry=False, resident_tables=False, relaxed_acceptance=None):
         self.ad = ad = adapters.for_model(model, revision)
         if ad.OFFLOAD:  # Raon-1 mini
             expert_cache_gb = 8 if expert_cache_gb is None else expert_cache_gb
@@ -194,10 +194,12 @@ class Engine:
                          two_stage_head=two_stage_head, draft_packed_codebooks=draft_packed_codebooks,
                          draft_request_consensus=draft_request_consensus, retired_slot_reads=retired_slot_reads,
                          metal_greedy_head=metal_greedy_head, partitioned_head=partitioned_head,
-                         sampled_draft_reentry=sampled_draft_reentry)
+                         sampled_draft_reentry=sampled_draft_reentry, relaxed_acceptance=relaxed_acceptance)
             used = [k for k in RAON_ONLY if given[k] not in (None, False)]
             if used:
                 raise ValueError(f"{', '.join(used)}: only for {adapter.NAME}, not {ad.NAME}")
+        if relaxed_acceptance is not None and not draft:
+            raise ValueError("relaxed acceptance requires draft decoding")
         if sampled_draft_reentry and not draft:
             raise ValueError("sampled draft reentry requires draft decoding")
         if draft_request_consensus and draft_packed_codebooks is None:
@@ -300,6 +302,10 @@ class Engine:
             from adapters.draft_fallback_reentry import use_recent_acceptance_reentry
 
             use_recent_acceptance_reentry(self.gen)
+        if relaxed_acceptance is not None:  # opt-in: sampled requests only, changes the output distribution
+            from adapters.relaxed_acceptance import use_relaxed_acceptance
+
+            use_relaxed_acceptance(self.gen, self.G, relaxed_acceptance)
         if retired_slot_reads and self.disk_embedding:
             from adapters.verify_retired_slots import use_retired_slot_reads
 
@@ -312,6 +318,10 @@ class Engine:
             from adapters.draft_resume import TurnEnd
 
             self.turn_end = TurnEnd(self.gen)
+        if ad.OFFLOAD and os.environ.get("RAON_ATTENTION_SUBMIT", "1") != "0":
+            from adapters.attention_submit import use_attention_submit
+
+            use_attention_submit(self.G)  # plain decoding only (see _tokens); RAON_ATTENTION_SUBMIT=0: off
         self.eos = set(self.tok.eos_token_ids)
         self._check_effort(reasoning_effort)
         self.end_of_turn = ad.end_of_turn(self.tok)
@@ -575,20 +585,26 @@ class Engine:
         if self.spec is not None and sampler is None:
             yield from self._tokens_spec(first, max_tokens)
             return
-        if self._pipeline_ok():
-            yield from self._tokens_pipelined(first, max_tokens, sampler)
-            return
-        y = first
-        for _ in range(max_tokens):
-            lg = self.model(mx.array([[y]]), cache=self.cache)[0, -1]
-            if sampler is None:
-                y = self.ad.greedy(self.G, lg)
-            else:
-                lp = lg.astype(mx.float32)
-                y = int(sampler((lp - mx.logsumexp(lp, axis=-1, keepdims=True))[None]).item())
-            if self.off.plain_decode:
-                self.off.complete_plain_token()
-            yield y
+        from adapters.attention_submit import ACTIVE
+
+        ACTIVE[0] = self.ad.OFFLOAD
+        try:
+            if self._pipeline_ok():
+                yield from self._tokens_pipelined(first, max_tokens, sampler)
+                return
+            y = first
+            for _ in range(max_tokens):
+                lg = self.model(mx.array([[y]]), cache=self.cache)[0, -1]
+                if sampler is None:
+                    y = self.ad.greedy(self.G, lg)
+                else:
+                    lp = lg.astype(mx.float32)
+                    y = int(sampler((lp - mx.logsumexp(lp, axis=-1, keepdims=True))[None]).item())
+                if self.off.plain_decode:
+                    self.off.complete_plain_token()
+                yield y
+        finally:
+            ACTIVE[0] = False
 
     def _pipeline_ok(self):
         """Gemma 4 and Qwen4 MoE: on unless RAON_PLAIN_PIPELINE=0, except Qwen4 MoE with its embedding tables on disk:
