@@ -9,6 +9,7 @@ shared expert is unchanged.
 
 With the offload the token embedding and the n-gram PLE tables (16 hash tables of about 10M rows in layer 1, 10.7
 GiB) also stay on disk (use_disk_tables): each call hashes its n-grams on the host and reads the rows it needs."""
+import os
 from pathlib import Path
 
 import numpy as np
@@ -59,7 +60,42 @@ def load(pkg, lazy=False):
     from vendor.mlx_lm_qwen4.qwen4_exp import Model, ModelArgs
 
     model, config = load_model(Path(pkg), lazy, get_model_classes=lambda config: (Model, ModelArgs))
+    if os.environ.get("RAON_QWEN4_FUSE", "1") != "0":
+        use_one_token_fusions(model)
     return model, load_tokenizer(Path(pkg), eos_token_ids=config.get("eos_token_id"))
+
+
+def use_one_token_fusions(model):
+    """Fewer small GPU kernels per decoded token, without custom kernels (RAON_QWEN4_FUSE=0: off).
+    The router multiplies a float32 input by its bf16 weight, which casts the weight to float32 at every token: the
+    float32 weight is made once here instead (same products, +42 MB). The hyper-connection mixers and the stream
+    injection (about a third of a token's kernels, all small) run as mx.compile graphs for one-token calls, which
+    fuses their element-wise steps; calls of several rows (prompts, draft verifies) keep the plain code."""
+    from vendor.mlx_lm_qwen4.qwen4_exp import layers as L
+
+    for layer in model.layers:
+        gate = getattr(getattr(layer, "mlp", None), "gate", None)
+        if gate is not None and "scales" not in gate and gate.weight.dtype != mx.float32:
+            gate.weight = gate.weight.astype(mx.float32)
+    if getattr(L.GatedResidual, "one_token_compiled", False):
+        return
+    call, inject = L.GatedResidual.__call__, L._inject
+    inject_one = mx.compile(inject)
+
+    def mixer(self, hyper):
+        if hyper.size != hyper.shape[-1]:
+            return call(self, hyper)
+        fn = self.__dict__.get("_one_token")
+        if fn is None:
+            fn = mx.compile(lambda h: call(self, h))
+            object.__setattr__(self, "_one_token", fn)
+        return fn(hyper)
+
+    def injection(hyper, x, scale):
+        return inject_one(hyper, x, scale) if hyper.size == hyper.shape[-1] else inject(hyper, x, scale)
+
+    mixer.one_token_compiled = True
+    L.GatedResidual.__call__, L._inject = mixer, injection
 
 
 def expert_tensor_id(name):
