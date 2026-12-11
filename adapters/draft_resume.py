@@ -49,7 +49,10 @@ def resumed(gen, cache, start):
             logits, feats, offset = base(ids[start:], c)
             return logits, feats, offset + start
 
-        patched += [(draft, "reset", lambda: None), (gen, "_prefill", rest)]
+        # the effort was set when the cache was made (a different effort starts a new cache); the package's check
+        # compares its float32 copy with the float and can refuse the same effort
+        patched += [(draft, "reset", lambda: None), (gen, "_prefill", rest),
+                    (model, "set_reasoning_effort", lambda cache, effort: None)]
     saved = [(obj, name, obj.__dict__.get(name)) for obj, name, _ in patched]
     for obj, name, value in patched:
         object.__setattr__(obj, name, value)
