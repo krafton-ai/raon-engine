@@ -151,6 +151,38 @@ def prefill_rows(model, rows, cache, chunk, spec=None):
         mx.eval([c.state for c in cache], spec.feed() if spec else [])
 
 
+def filter_batch_cache(cache, keep):
+    """Keep the batch rows `keep` of a Raon-1 mini cache, in place. Returns False and changes nothing when a layer's
+    cache is of a type this does not know (the caller then keeps computing the finished rows)."""
+    size = None
+    for c in cache:
+        if type(c) is KVCache:
+            rows = None if c.keys is None else c.keys.shape[0]
+        elif type(c) is ArraysCache or type(c).__name__ == "EffortCache" and isinstance(c, ArraysCache):
+            sizes = {a.shape[0] for a in c.cache if a is not None}
+            rows = sizes.pop() if len(sizes) == 1 else None
+            # The batch-wide alpha of shape (1,) is kept as is; a per-row alpha must have one value per row.
+            if hasattr(c, "alpha") and c.alpha.shape[0] not in (1, rows):
+                return False
+        else:
+            return False
+        if rows is None or size not in (None, rows):
+            return False
+        size = rows
+    idx = mx.array(keep)
+    for c in cache:
+        if type(c) is KVCache:
+            # Every row is at the same position (offset) and MLA has no RoPE, so only the batch axis changes.
+            c.keys, c.values = c.keys[idx], c.values[idx]
+        elif hasattr(c, "alpha") and c.alpha.shape[0] == 1:
+            # EffortCache.filter would index the batch-wide alpha of shape (1,) with row numbers.
+            ArraysCache.filter(c, idx)
+        else:
+            c.filter(idx)
+    mx.eval([c.state for c in cache])
+    return True
+
+
 def effort_error(effort, efforts):
     """The message for a reasoning effort the loaded model does not take."""
     return (f"unknown reasoning effort {effort!r}; this model accepts: {', '.join(efforts)}"
@@ -467,7 +499,7 @@ class Engine:
             raise
 
     def run_batch(self, prompts, limits, cancelled, on_text, on_done):
-        """Decode equal-length greedy requests. Callbacks are indexed by batch row."""
+        """Decode equal-length greedy requests. Callbacks are indexed by the request's row in `prompts`."""
         if not self.ad.OFFLOAD:
             raise ValueError(f"experimental batching: Raon-1 mini only, not {self.ad.NAME}")
         if self.gen is not None or self.two_stage_head:
@@ -486,6 +518,8 @@ class Engine:
         current = [p[-1] for p in prompts]
         greedy = self.G["_greedy_row"]
         finished = []
+        batch = list(range(size))  # the request (original row) of each cache row
+        shrink = True
         try:
             t = time.perf_counter()
             prefill_rows(self.model, [p[:-1] for p in prompts], cache, self.prefill_chunk)
@@ -495,9 +529,16 @@ class Engine:
                 active = [running and not cancelled(row) for row, running in enumerate(active)]
                 if not any(active):
                     break
+                # Finished and cancelled rows leave the cache, so later steps compute only the live rows. If a cache
+                # type cannot drop rows, they stay in the batch (computed, results ignored).
+                keep = [i for i, row in enumerate(batch) if active[row]]
+                if shrink and len(keep) < len(batch):
+                    shrink = filter_batch_cache(cache, keep)
+                    if shrink:
+                        batch, current = [batch[i] for i in keep], [current[i] for i in keep]
                 logits = self.off.decode_batch(self.model, mx.array([[y] for y in current]), cache)
-                current = mx.stack([greedy(logits[row, -1]) for row in range(size)]).tolist()
-                for row, y in enumerate(current):
+                current = mx.stack([greedy(logits[i, -1]) for i in range(len(batch))]).tolist()
+                for row, y in zip(batch, current):
                     if not active[row] or cancelled(row):
                         active[row] = False
                         continue

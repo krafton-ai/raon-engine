@@ -373,9 +373,10 @@ class Offload:
                 self.plain_shared_gate = CombinedSingleExpertGate(G)
 
     def decode_batch(self, model, inputs, cache):
-        """Run one decode step for equal-position requests sharing this expert cache."""
-        if inputs.ndim != 2 or inputs.shape[0] < 2 or inputs.shape[1] != 1:
-            raise ValueError("decode_batch expects multiple single-token rows")
+        """Run one decode step for equal-position requests sharing this expert cache. One row (the last live row of a
+        shrunk batch) takes the same MoE path as a single-request decode token."""
+        if inputs.ndim != 2 or inputs.shape[0] < 1 or inputs.shape[1] != 1:
+            raise ValueError("decode_batch expects single-token rows")
         self._batch_decode = True
         try:
             return model(inputs, cache=cache)
