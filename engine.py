@@ -643,8 +643,14 @@ class Engine:
     def _spec_plain(self, y, count):
         """The draft's low-acceptance fallback: `count` plain one-row greedy steps from token y (the same calls as the
         plain loop), capturing the draft's taps; the draft reads them once at the end, also when the consumer stops
-        early. Yields the tokens."""
+        early. Yields the tokens. With the plain pipeline (_pipeline_ok) a step is built and submitted from the previous
+        step's pending token before the host reads it, as _tokens_pipelined does; a step fed ahead when the consumer
+        stops is undone (step_marks), so the caches end as without the pipeline (RAON_SPEC_PIPELINE=0: off)."""
         sp, feats = self.spec, []
+        if (os.environ.get("RAON_SPEC_PIPELINE") != "0" and count > 1 and self._pipeline_ok()
+                and step_marks(self.cache) is not None):
+            yield from self._spec_plain_pipelined(y, count)
+            return
         try:
             for _ in range(count):
                 with sp.capture():
@@ -655,6 +661,44 @@ class Engine:
                 self._spec_plain_n += 1
                 yield y
         finally:
+            if feats:
+                sp.draft.add_context(mx.concatenate(feats, axis=0))
+
+    def _spec_plain_pipelined(self, y, count):
+        sp, off, feats = self.spec, self.off, []
+        off.plain_pipeline = off.defer_slot_write_fence = True
+        ahead, marks = False, None
+
+        def step(tok):
+            with sp.capture():
+                lg = self.model(tok.reshape(1, 1), cache=self.cache)[0, -1]
+            nxt = self.ad.next_token(self.G, lg)
+            feats.append(sp.taps.take())
+            mx.async_eval(nxt, feats[-1])
+            return nxt
+
+        try:
+            nxt = step(mx.array([y], dtype=mx.uint32))
+            for i in range(count):
+                cur = nxt
+                ahead = i + 1 < count
+                if ahead:
+                    marks = step_marks(self.cache)
+                    nxt = step(cur)  # feeds token i (still pending) and starts token i + 1
+                y = int(cur.item())
+                self._spec_plain_n += 1
+                yield y
+            ahead = False
+        except GeneratorExit:
+            if ahead and marks is not None:
+                mx.eval(nxt)
+                undo_step(marks)
+                feats.pop()  # the undone step's taps: the draft has not seen that position
+                off.drop_token()
+            raise
+        finally:
+            off.plain_pipeline = False
+            off.defer_slot_write_fence = type(off).defer_slot_write_fence
             if feats:
                 sp.draft.add_context(mx.concatenate(feats, axis=0))
 
