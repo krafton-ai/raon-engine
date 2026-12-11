@@ -1,3 +1,4 @@
+import os
 import sys
 import unittest
 from types import SimpleNamespace
@@ -75,7 +76,9 @@ class BatchCLIOptionsTests(unittest.TestCase):
 
 
 class EngineBatchTests(unittest.TestCase):
-    def run_batch(self, rows, limits, cancel_on_text=False):
+    def run_batch(self, rows, limits, cancel_on_text=False, can_filter=True):
+        """rows: each step's token for every original row. The fake model returns the tokens of the rows still in
+        the batch; self.widths records how many rows each step received."""
         target = engine.Engine.__new__(engine.Engine)
         target.ad = SimpleNamespace(OFFLOAD=True, NAME="Raon-1 mini")
         target.gen = None
@@ -84,7 +87,19 @@ class EngineBatchTests(unittest.TestCase):
         target.model = Mock()
         target.cache = Mock()
         target.off = Mock()
-        target.off.decode_batch.side_effect = [np.array(row).reshape(len(limits), 1) for row in rows]
+        live, self.widths = list(range(len(limits))), []
+
+        def decode_batch(model, inputs, cache):
+            self.widths.append(inputs.shape[0])
+            return np.array([rows[len(self.widths) - 1][r] for r in live]).reshape(len(live), 1)
+
+        def filter_cache(cache, keep):
+            self.assertIs(cache, target.cache)
+            if can_filter:
+                live[:] = [live[i] for i in keep]
+            return can_filter
+
+        target.off.decode_batch.side_effect = decode_batch
         target.G = {"_greedy_row": lambda value: value}
         target.eos = {0}
         target.tok = SimpleNamespace(decode=lambda tokens: "".join(chr(token) for token in tokens))
@@ -98,7 +113,8 @@ class EngineBatchTests(unittest.TestCase):
 
         fake_mx = SimpleNamespace(array=np.array, stack=np.stack, reset_peak_memory=lambda: None,
                                   clear_cache=lambda: None)
-        with patch.object(engine, "mx", fake_mx), patch.object(engine, "prefill_rows"):
+        with patch.object(engine, "mx", fake_mx), patch.object(engine, "prefill_rows"), \
+                patch.object(engine, "filter_batch_cache", side_effect=filter_cache):
             target.run_batch([[1, 2, 3]] * len(limits), limits, cancelled.__contains__,
                               on_text, completed.__setitem__)
         self.assertEqual(target.off.decode_batch.call_count, len(rows))
@@ -130,6 +146,99 @@ class EngineBatchTests(unittest.TestCase):
         pieces, complete = self.run_batch([(65, 97), (66, 98)], (5, 2), cancel_on_text=True)
         self.assertEqual(pieces, [["A"], ["a", "b"]])
         self.assertEqual(list(complete), [1])
+        self.assertEqual(self.widths, [2, 1])  # the cancelled row leaves before the next step
+
+    def test_finished_rows_leave_the_batch(self):
+        # Row 1 ends by EOS at step 2, row 0 by its limit at step 3; row 2 continues alone.
+        steps = [(65, 97, 120), (66, 0, 121), (67, 98, 122), (68, 99, 123)]
+        pieces, complete = self.run_batch(steps, (3, 5, 4))
+        self.assertEqual(self.widths, [3, 3, 2, 1])
+        self.assertEqual(pieces, [["A", "B", "C"], ["a"], ["x", "y", "z", "{"]])
+        self.assertEqual({row: r["text"] for row, r in complete.items()}, {0: "ABC", 1: "a", 2: "xyz{"})
+        self.assertEqual([complete[row]["finish_reason"] for row in range(3)], ["length", "stop", "length"])
+        self.assertEqual([complete[row]["batch_size"] for row in range(3)], [3, 3, 3])
+
+    def test_rows_stay_when_the_cache_cannot_drop_them(self):
+        steps = [(65, 97, 120), (66, 0, 121), (67, 98, 122), (68, 99, 123)]
+        pieces, complete = self.run_batch(steps, (3, 5, 4), can_filter=False)
+        self.assertEqual(self.widths, [3, 3, 3, 3])
+        self.assertEqual({row: r["text"] for row, r in complete.items()}, {0: "ABC", 1: "a", 2: "xyz{"})
+
+
+class FilterBatchCacheTests(unittest.TestCase):
+    """CPU-only: small caches with the layouts of Raon-1 mini's make_cache() after a batched prompt."""
+    PACKAGE = ("/Users/waitlee/.cache/huggingface/hub/models--KRAFTON--Raon-1-mini-mlx/snapshots/"
+               "f4b4a36ab4e72fa29fdad69e08bd27309bf52fcf/raon_mlx_model.py")
+
+    def setUp(self):
+        import mlx.core as mx
+        self.mx = mx
+        self.device = mx.default_device()
+        mx.set_default_device(mx.cpu)
+
+    def tearDown(self):
+        self.mx.set_default_device(self.device)
+
+    def effort_cache_class(self):
+        import importlib.util
+        if not os.path.exists(self.PACKAGE):
+            self.skipTest("Raon-1 mini package not downloaded")
+        spec = importlib.util.spec_from_file_location("raon_mlx_model_filter_test", self.PACKAGE)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)  # class definitions only; no weights
+        return module.EffortCache
+
+    def caches(self, rows, alpha=(0.5,)):
+        from mlx_lm.models.cache import ArraysCache, KVCache
+        mx = self.mx
+        per_row = mx.arange(rows, dtype=mx.float32)
+        mla = KVCache()
+        mla.step = 8
+        mla.update_and_fetch(mx.broadcast_to(per_row.reshape(rows, 1, 1, 1), (rows, 1, 5, 4)),
+                             mx.broadcast_to(per_row.reshape(rows, 1, 1, 1), (rows, 1, 5, 2)))
+        rda = ArraysCache(2)
+        rda[0] = mx.broadcast_to(per_row.reshape(rows, 1, 1), (rows, 3, 6))
+        rda[1] = mx.broadcast_to(per_row.reshape(rows, 1, 1, 1), (rows, 2, 4, 4))
+        effort = self.effort_cache_class()(2)
+        effort[0], effort[1] = rda[0] + 100, rda[1] + 100
+        effort.alpha, effort.active = mx.array(alpha, dtype=mx.float32), True
+        return [rda, effort, mla]
+
+    def test_keeps_selected_rows_of_every_cache(self):
+        rda, effort, mla = cache = self.caches(4)
+        self.assertTrue(engine.filter_batch_cache(cache, [1, 3]))
+        self.assertEqual(mla.offset, 5)
+        self.assertEqual(mla.keys.shape, (2, 1, 8, 4))
+        self.assertEqual(mla.keys[:, 0, 0, 0].tolist(), [1, 3])
+        self.assertEqual(mla.values[:, 0, :5, 0].tolist(), [[1] * 5, [3] * 5])
+        self.assertEqual([rda[0][:, 0, 0].tolist(), rda[1][:, 0, 0, 0].tolist()], [[1, 3], [1, 3]])
+        self.assertEqual([effort[0][:, 0, 0].tolist(), effort[1][:, 0, 0, 0].tolist()], [[101, 103], [101, 103]])
+        self.assertEqual(effort.alpha.tolist(), [0.5])  # one alpha for the whole batch stays
+        self.assertTrue(engine.filter_batch_cache(cache, [1]))
+        self.assertEqual(mla.keys[:, 0, 0, 0].tolist(), [3])
+        self.assertEqual(effort[1].shape, (1, 2, 4, 4))
+        self.assertEqual(effort.alpha.tolist(), [0.5])
+
+    def test_per_row_alpha_is_filtered(self):
+        _, effort, _ = cache = self.caches(3, alpha=(0.1, 0.2, 0.3))
+        self.assertTrue(engine.filter_batch_cache(cache, [0, 2]))
+        self.assertEqual([round(a, 3) for a in effort.alpha.tolist()], [0.1, 0.3])
+
+    def test_unknown_layout_changes_nothing(self):
+        from mlx_lm.models.cache import RotatingKVCache
+        for broken in ("alpha", "type", "rows"):
+            with self.subTest(broken=broken):
+                rda, effort, mla = cache = self.caches(4)
+                if broken == "alpha":
+                    effort.alpha = self.mx.zeros((2,))
+                elif broken == "type":
+                    cache.append(RotatingKVCache(max_size=4))
+                else:
+                    rda[1] = rda[1][:3]
+                keys = mla.keys
+                self.assertFalse(engine.filter_batch_cache(cache, [0]))
+                self.assertIs(mla.keys, keys)
+                self.assertEqual(effort[0].shape[0], 4)
 
 
 if __name__ == "__main__":

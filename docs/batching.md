@@ -10,8 +10,10 @@ venv/bin/python server.py --model KRAFTON/Raon-1-mini-mlx --expert-cache-gb 8 --
 
 The worker collects compatible requests for up to 10 ms. The cap accepts 1–8 and defaults to 8. A cap of 1 runs requests sequentially.
 Eligible requests use greedy decoding, equal tokenized prompt lengths, the server's default reasoning
-effort and no custom stop strings. Other requests use the single-request path. The batch membership is
-fixed during generation. Each request has its own conversation state, and the batch shares the expert cache.
+effort and no custom stop strings. Other requests use the single-request path. No request joins a running
+batch, but a request leaves it as soon as it finishes or is cancelled, so later steps decode only the remaining
+requests (the last one alone). Each request has its own conversation state, and the batch shares the expert cache.
+The speed and quality tables below were measured before finished requests left the batch.
 
 ## Speed by cache size
 
