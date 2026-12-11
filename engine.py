@@ -330,14 +330,15 @@ class Engine:
             except BaseException:
                 self.off.close()
                 raise
+        if relaxed_acceptance is not None:  # opt-in: sampled requests only, changes the output distribution; installed before
+            # the reentry wrapper so that one still counts accepted tokens (it replaces the sampled verify kernels)
+            from adapters.relaxed_acceptance import use_relaxed_acceptance
+
+            use_relaxed_acceptance(self.gen, self.G, relaxed_acceptance)
         if sampled_draft_reentry:
             from adapters.draft_fallback_reentry import use_recent_acceptance_reentry
 
             use_recent_acceptance_reentry(self.gen)
-        if relaxed_acceptance is not None:  # opt-in: sampled requests only, changes the output distribution
-            from adapters.relaxed_acceptance import use_relaxed_acceptance
-
-            use_relaxed_acceptance(self.gen, self.G, relaxed_acceptance)
         if retired_slot_reads and self.disk_embedding:
             from adapters.verify_retired_slots import use_retired_slot_reads
 

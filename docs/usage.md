@@ -189,10 +189,12 @@ Set `--decode-concurrency 1` for sequential decoding. The server also accepts `-
   For example, pass `--draft --two-stage-head --temperature 0.6 --top-k 20 --top-p 0.95`.
 - Both help most on structured or repetitive answers (code, JSON, tables, lists).
 - `--sampled-draft-reentry` shortens a sampled fallback chunk when recent DFlash2 proposals were accepted.
-- `--relaxed-acceptance TAU` (experimental) accepts more sampled draft tokens: a proposed token is kept when the usual test passes or when the model's probability for it is at least TAU. More tokens per check (about +0.29 at TAU 0.2 on recorded rounds), but the output distribution leans toward the draft's choices; on 32 sampled bench prompts the decode speed change was +4.5 tok/s [−10.3, +19.2] (95% CI), not separable from noise.
   This can change token sequences for a fixed seed. The expert cache stays warm across requests, so a changed
   sampled response can also affect the output of a later request. In the Python API, pass
   `sampled_draft_reentry=True` to `Engine` with `draft=True`.
+- `--relaxed-acceptance TAU` (experimental) accepts more sampled draft tokens: a proposed token is kept when the usual test passes or when the model's probability for it is at least TAU. More tokens per check (about +0.29 at TAU 0.2 on recorded rounds), but the output distribution leans toward the draft's choices; on 32 sampled bench prompts the decode speed change was +4.5 tok/s [−10.3, +19.2] (95% CI), not separable from noise.
+  Sampled checks then run in MLX instead of the compact Metal kernels above. In the Python API, pass
+  `relaxed_acceptance=TAU` to `Engine` with `draft=True`.
 - Gemma 4 and Qwen4 MoE with `--draft`: z-lab's DFlash draft (Gemma 4 26B-A4B) or RadixArk's DFlash2 draft (Qwen4
   35B-A3B) proposes tokens and the model checks 4 or 7 of them in one call; greedy requests only. Rejected rows leave
   the caches exactly, but a call of several rows rounds differently from one-row calls, so near-ties can break the
