@@ -80,6 +80,30 @@ def undo_step(marks):
             c.cache[:] = arrays
 
 
+def held(text, stop):
+    """How many characters at the end of text could still begin a stop string (to be held back from streaming)."""
+    for k in range(min(len(text), max((len(x) for x in stop), default=1) - 1), 0, -1):
+        tail = text[-k:]
+        if any(x.startswith(tail) for x in stop):
+            return k
+    return 0
+
+
+def incremental_decoder(tok):
+    """A function id -> new text (None while a character is incomplete) for a byte-level tokenizer whose decode adds
+    nothing (no space clean-up), whose pieces then join to the same text as decode; None for other tokenizers."""
+    try:
+        from tokenizers.decoders import ByteLevel, DecodeStream
+    except ImportError:
+        return None
+    backend = getattr(tok, "backend_tokenizer", None) or getattr(getattr(tok, "_tokenizer", None), "backend_tokenizer", None)
+    hf = getattr(tok, "_tokenizer", tok)
+    if getattr(hf, "clean_up_tokenization_spaces", None) is not False or not isinstance(getattr(backend, "decoder", None), ByteLevel):
+        return None
+    stream = DecodeStream(skip_special_tokens=False)
+    return lambda token: stream.step(backend, token)
+
+
 class Resident:
     """Stands in for the expert offload when the whole model is in memory: nothing is read from disk."""
     plain_decode = plain_pipeline = defer_slot_write_fence = verifying = False
@@ -704,9 +728,13 @@ class Engine:
 
     def _collect(self, tokens, stop, on_text):
         """Consume generated ids up to an end-of-sequence token or a stop string, streaming text to on_text.
-        Returns (ids without the end token, finish_reason, cut position or None, full text, answer)."""
-        out, finish, shown, cut = [], "length", "", None
-        hold = max((len(x) for x in stop), default=1) - 1  # a stop string may still be completing: hold its length back
+        Returns (ids without the end token, finish_reason, cut position or None, full text, answer).
+        The text grows by each token's piece (a byte-level tokenizer's stream decoder) instead of decoding every id
+        again at every token; other tokenizers decode the whole output each time. Only the end of the text that could
+        still become a stop string is held back."""
+        out, finish, shown, cut, s = [], "length", "", None, ""
+        step = incremental_decoder(self.tok) if stop or on_text else None
+        longest = max((len(x) for x in stop), default=0)
         for y in tokens:
             if self._t_first is None:
                 self._t_first = time.perf_counter()
@@ -714,19 +742,29 @@ class Engine:
                 finish = "stop"
                 break
             out.append(y)
-            if stop or on_text:
-                s = self.tok.decode(out)
-                hit = min((s.find(x) for x in stop if x in s), default=-1)
-                if hit >= 0:
-                    cut, finish = hit, "stop"
-                    s = s[:hit]
-                if cut is None and hold:
-                    s = s[:len(s) - hold]
-                if on_text and not s.endswith("\ufffd") and len(s) > len(shown) and s.startswith(shown):
-                    on_text(s[len(shown):])
-                    shown = s
-                if cut is not None:
-                    break
+            if not (stop or on_text):
+                continue
+            before = len(s)
+            if step is not None:
+                try:
+                    piece = step(y)
+                except Exception:  # e.g. an id the stream decoder does not take: decode everything from here on
+                    step, before = None, 0
+                else:
+                    s += piece or ""  # None: the token ends inside a character
+            if step is None:
+                s, before = self.tok.decode(out), 0
+            start = max(0, before - longest + 1)
+            hit = min((i for i in (s.find(x, start) for x in stop) if i >= 0), default=-1)
+            if hit >= 0:
+                cut, finish = hit, "stop"
+            if on_text:
+                ready = s[:hit] if hit >= 0 else s[:len(s) - held(s, stop)]
+                if not ready.endswith("\ufffd") and len(ready) > len(shown) and ready.startswith(shown):
+                    on_text(ready[len(shown):])
+                    shown = ready
+            if cut is not None:
+                break
         full = self.tok.decode(out)
         answer = full if cut is None else full[:cut]
         if on_text and len(answer) > len(shown) and answer.startswith(shown):

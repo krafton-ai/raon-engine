@@ -243,8 +243,9 @@ def make_handler(worker, default_max_tokens):
                 stop = [stop] if isinstance(stop, str) else list(stop)
                 if not all(isinstance(x, str) for x in stop):
                     raise ValueError("stop must be a string or a list of strings")
-                max_tokens = req.get("max_tokens") or req.get("max_completion_tokens") or default_max_tokens
-                if not (isinstance(max_tokens, int) and max_tokens >= 1):
+                given = [req[k] for k in ("max_tokens", "max_completion_tokens") if req.get(k) is not None]
+                max_tokens = given[0] if given else default_max_tokens  # an explicit 0 is an error, not the default
+                if not (type(max_tokens) is int and max_tokens >= 1):
                     raise ValueError("max_tokens must be an integer >= 1")
                 top_k = req.get("top_k", 0)
                 validate_top_k(top_k)
