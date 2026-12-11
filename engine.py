@@ -280,6 +280,14 @@ class Engine:
             from adapters.verify_retired_slots import use_retired_slot_reads
 
             use_retired_slot_reads(self.gen, self.off)
+        # with the draft, a later turn reuses the earlier conversation's cache (not with the opt-in draft options that
+        # keep request-local state); RAON_DRAFT_REUSE=0 turns this off
+        self.turn_end = None
+        if (self.gen is not None and os.environ.get("RAON_DRAFT_REUSE", "1") != "0"
+                and draft_packed_codebooks is None and not sampled_draft_reentry and not retired_slot_reads):
+            from adapters.draft_resume import TurnEnd
+
+            self.turn_end = TurnEnd(self.gen)
         self.eos = set(self.tok.eos_token_ids)
         self._check_effort(reasoning_effort)
         self.end_of_turn = ad.end_of_turn(self.tok)
@@ -318,6 +326,7 @@ class Engine:
         self.ad.set_effort(self.model, self.cache, self.effort)
         self.cache_text, self.cache_tokens, self.cache_ids = "", 0, []
         self.snap = None  # (text, ids, cache) at the end of the last chat prompt before its generation prompt
+        self.draft_state = None  # with the draft: (text, ids, cache) the draft generator's cache holds
 
     def _check_effort(self, effort):
         """Reasoning effort: none (thinking off), low, medium, high, xhigh, max, or None for the model's default.
@@ -781,31 +790,57 @@ class Engine:
         return dict(ttft_s=round(t_first - self._t_req, 4), decode_s=round(t_end - t_first, 4))
 
     def _run_draft(self, text, max_tokens, temperature, top_p, stop, on_text, *, top_k=0, seed=None):
-        """Speculative decoding with the DFlash2 draft. The generator keeps its own KV cache, so every request
-        processes its whole prompt (no reuse of the previous turn)."""
-        ids = self.encode(text)
-        self.reset()
+        """Speculative decoding with the DFlash2 draft. The engine keeps the generator's cache: when the text starts
+        with the text it holds (the previous turn's prompt and answer), only the rest is processed; otherwise the
+        whole prompt is (and always without TurnEnd, i.e. with RAON_DRAFT_REUSE=0 or the opt-in draft options)."""
+        from adapters.draft_resume import cached_length, resumed
+
+        st, self.draft_state = self.draft_state, None
+        if st is not None and self.turn_end is not None and len(text) > len(st[0]) and text.startswith(st[0]):
+            ids, start, cache = st[1] + self.encode(text[len(st[0]):]), len(st[1]), st[2]
+        else:
+            ids, start = self.encode(text), 0
+            self.reset()
+            cache = self.model.make_cache()
+        del st
         self.off.reset_stats()
         sampling = adapter.sampling(self.G, temperature, top_p, top_k=top_k, seed=seed)  # no seed: a random key
         t0 = time.perf_counter()
-        first = []
+        first, got = [], []
+        end = self.turn_end
+        if end is not None:
+            end.eos, end.remaining = self.eos, max_tokens
 
         def stream():
-            for y in self.gen.stream(ids, max_tokens, eos=self.eos, sampling=sampling, effort=self.effort):
-                if not first:
-                    first.append(time.perf_counter())
-                yield int(y)
+            with resumed(self.gen, cache, start):
+                for y in self.gen.stream(ids, max_tokens, eos=self.eos, sampling=sampling, effort=self.effort):
+                    if not first:
+                        first.append(time.perf_counter())
+                    got.append(int(y))
+                    if end is not None:
+                        end.remaining -= 1
+                    yield got[-1]
         tokens = stream()
         try:
             out, finish, cut, full, answer = self._collect(tokens, stop, on_text)
         finally:
             tokens.close()
+            if end is not None:
+                end.remaining = None
         t1 = time.perf_counter()
         self.off.finish()
+        if end is not None:
+            # the cache holds the ids and the answer's tokens but the last (or all of them, when a fallback stretch
+            # fed the last one ahead); anything else (a stop string inside a round): start over next time
+            kept = cached_length(self.model, cache) - len(ids)
+            if len(got) - 1 <= kept <= len(got):
+                done = self.tok.decode(got[:kept])
+                if not done.endswith("\ufffd"):
+                    self.draft_state = (text + done, ids + got[:kept], cache)
         t_first = first[0] if first else t1
         st = self.off.stats()
-        return dict(text=answer, finish_reason=finish, prompt_tokens=len(ids), reused_tokens=0,
-                    prefilled_tokens=len(ids), completion_tokens=len(out),
+        return dict(text=answer, finish_reason=finish, prompt_tokens=len(ids), reused_tokens=start,
+                    prefilled_tokens=len(ids) - start, completion_tokens=len(out),
                     prefill_s=round(t_first - t0, 3),  # prompt and first token
                     decode_tok_s=round(max(len(out) - 1, 0) / max(t1 - t_first, 1e-9), 1),
                     **self._times(t1),
